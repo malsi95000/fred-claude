@@ -16,19 +16,17 @@ Sur l'ordinateur du propriétaire, le code vit dans `Bureau\fred` et `Bureau\fre
 l'environnement Python et les réglages du superviseur en dépendent. Le dossier `Bureau\fred-claude` ne
 contient que l'historique Git, ce fichier et le script d'enregistrement : il ne recopie pas le code.
 
-Pour enregistrer l'état actuel des deux dossiers et l'envoyer sur GitHub :
+Pour enregistrer l'état actuel des deux dossiers :
 
 ```powershell
-.\enregistrer.cmd "Ce qui a changé"
+.\enregistrer.cmd "Ce qui a changé" --local
 ```
 
-(`--local` pour enregistrer sans envoyer.)
+Le dépôt est local : aucun dépôt distant n'est configuré. Si vous en ajoutez un (`git remote add origin …`),
+la même commande sans `--local` y envoie aussi le commit.
 
-## Repartir d'un clone
+## Repartir d'une copie du dépôt
 
-```powershell
-git clone https://github.com/malsi95000/fred-claude.git
-```
-
-Gardez `fred` et `fred-supervisor` côte à côte (le superviseur trouve Fred dans `..\fred`), puis suivez
-« Démarrage rapide » dans `fred/README.md` : création du venv, installation, PostgreSQL local, `fred init`.
+Après un `git clone` de ce dépôt, gardez `fred` et `fred-supervisor` côte à côte (le superviseur trouve
+Fred dans `..\fred`), puis suivez « Démarrage rapide » dans `fred/README.md` : création du venv,
+installation, PostgreSQL local, `fred init`.

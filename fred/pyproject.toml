@@ -1,7 +1,7 @@
 [project]
 name = "fred"
 version = "0.1.0"
-description = "Fred — agent logiciel autonome (phases 1 à 3 : noyau sûr, action contrôlée, autonomie productive ; LLM simulé)"
+description = "Fred — agent logiciel autonome (phases 1 à 4 : noyau sûr, action contrôlée, autonomie productive, apprentissage ; LLM simulé)"
 requires-python = ">=3.12"
 dependencies = ["pydantic>=2.7", "psycopg[binary]>=3.2"]
 
