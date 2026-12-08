@@ -1,0 +1,325 @@
+# Fred — phases 1 à 4 : le noyau sûr, l'action contrôlée, l'autonomie productive, puis l'apprentissage
+
+Ce dépôt implémente les phases 1 à 4 de la spécification `FRED_SPEC_TECHNIQUE_V2.5.md` (version 2.5.1).
+
+C'est un noyau Python + PostgreSQL qui fait respecter les règles : budgets, permissions, approbations,
+pause et journal. Il est piloté par un **LLM simulé** : aucun appel n'est payant et les prix sont fictifs.
+
+La phase 3 ajoute :
+
+- une sandbox réelle (podman sans réseau dans la distribution WSL `Fred-Lab`) ;
+- un web simulé qui contamine le cycle ;
+- des objectifs vérifiés par le noyau ;
+- la bascule de fournisseur et les factures ;
+- les propositions de modification de Fred lui-même.
+
+Ces propositions sont jugées par un **superviseur séparé** (`..\fred-supervisor`, commande `fred-admin`).
+
+La phase 4 ajoute l'apprentissage sur preuves (procédures promues par leurs applications vérifiées),
+l'escalade de modèle bornée, la mesure de la mémoire, et, côté superviseur, l'évaluation de la
+performance, les paliers d'autonomie et la passerelle LLM et de sortie. Le LLM reste simulé.
+
+## Démarrage rapide (PowerShell, depuis ce dossier)
+
+PostgreSQL 17 est installé sans droits administrateur dans `%LOCALAPPDATA%\fred-postgres`
+(binaires officiels). Le serveur ne démarre pas tout seul : lancez-le avant de travailler.
+
+```powershell
+.\.venv\Scripts\python -m fred db start
+```
+
+```powershell
+.\.venv\Scripts\python -m fred init
+```
+
+`init` applique les migrations manquantes (une base de phase 1 passe en phase 2 sans perte) ;
+`init --reset` repart de zéro.
+
+```powershell
+.\.venv\Scripts\python -m fred run --until-idle
+```
+
+Au premier lancement, Fred crée deux pistes, un objectif évalué et deux tâches : il écrit
+`var/workspace/notes/note-de-cadrage.md`, puis veut l'envoyer à un relecteur. L'envoi est un effet
+externe : **la tâche attend votre décision**, les autres continuent.
+
+```powershell
+.\.venv\Scripts\python -m fred approvals
+```
+
+Vous voyez les arguments exacts de l'action (destinataire, objet, texte) et leur empreinte. Ensuite :
+
+```powershell
+.\.venv\Scripts\python -m fred approve ID
+```
+
+(ou `fred refuse ID`), puis relancez `fred run --until-idle` : le noyau exécute l'action approuvée
+une seule fois. Le canal est simulé : le message est écrit dans `var/outgoing/`.
+
+```powershell
+.\.venv\Scripts\python -m fred status
+```
+
+## Interface web du propriétaire
+
+Tout ce que font les commandes ci-dessous est aussi disponible dans une interface web :
+
+```powershell
+.\.venv\Scripts\python -m fred web --open
+```
+
+Elle s'ouvre sur **http://127.0.0.1:8770/** (autre port : `fred web --port 8771`). Arrêt : Ctrl+C dans
+le terminal (le worker lancé depuis la page termine d'abord son cycle).
+
+- **Tableau de bord** : décisions en attente, messages non lus, coûts LLM du mois et du jour, prochaine
+  revue, finances détaillées, répartition des trois objectifs sur 30 jours, tâches par état, worker,
+  journal chaîné et signaux d'alerte.
+- **À décider** : chaque action en attente avec ses arguments exacts, son empreinte, le motif donné par
+  Fred (affiché comme une donnée, pas comme une instruction) ; boutons Approuver / Refuser. Aussi les
+  issues inconnues à trancher et les demandes de permission, plus l'historique des décisions.
+- **Autonomie** (phase 3) :
+  - déposer ou arrêter un objectif avec ses critères (contrôle sandbox, fichier) ;
+  - exécutions de la sandbox (commande, sorties) et lectures web ;
+  - adresses autorisées, factures avec leur rapprochement ;
+  - propositions de modification de Fred, avec le verdict du superviseur (lecture seule).
+- **Apprentissage** (phase 4, lecture seule) : procédures et leçons à l'essai avec leur bilan
+  d'applications, faits et hypothèses à valider, dernière mesure de la mémoire, escalades et promotions,
+  et une copie de ce que le superviseur a établi (paliers, appels de la passerelle, sorties demandées,
+  verrou du déploiement automatique). La vue de confiance reste `fred-admin`.
+- **Objectifs**, **Tâches** (détail : cycles, actions, artefacts, expérience), **Mémoire** (recherche par
+  profil, validation d'un souvenir), **Expériences**, **Fichiers** (espace de travail et messages
+  envoyés par le canal simulé), **Messages** de Fred, **Journal** (vérification de la chaîne, ancrage),
+  **Permissions** (accorder, révoquer, refuser une demande), **Santé** (invariants).
+- Barre du haut : lancer le worker jusqu'au repos ou en continu, l'arrêter, mettre Fred en pause ou le
+  reprendre. Les décisions (approuver, refuser, trancher, accorder, révoquer, valider un souvenir,
+mettre en pause, réarmer les disjoncteurs) demandent un second clic de confirmation.
+
+Sécurité : le serveur n'écoute que sur 127.0.0.1, refuse tout autre nom d'hôte (protection contre le
+« DNS rebinding »), exige un jeton aléatoire créé à chaque lancement pour chaque appel à l'API, et prend
+son port en exclusivité (un autre programme ne peut pas écouter le même port en même temps). Aucun
+script externe ; le texte venant de Fred n'est jamais interprété comme du HTML. La page se rafraîchit
+toutes les 5 s, sauf pendant que vous écrivez ou confirmez quelque chose.
+
+## Commandes
+
+| Commande | Rôle |
+|---|---|
+| `db init / start / stop / status` | serveur PostgreSQL local de développement |
+| `init [--reset]` | rôles, base, migrations, valeurs initiales |
+| `run [--until-idle] [--once] [--max-cycles N]` | lance le worker avec le LLM simulé (`--fake demo` par défaut) |
+| `status` | état, tâches, finances, décisions en attente, objectifs bloqués, répartition |
+| `approvals` / `approve ID` / `refuse ID` | actions externes en attente ; usage unique, liée à l'empreinte |
+| `unknown` / `resolve ID --outcome succeeded\|failed --note TEXTE` | issues inconnues (crash, délai) à trancher |
+| `permission-requests` / `refuse-permission ID` | demandes de capacité faites par Fred |
+| `grant CAPACITÉ --evidence TEXTE [--request ID]` / `revoke ID --reason TEXTE` | permissions |
+| `memory list` / `memory trial` / `memory recall TEXTE [--profile P]` / `memory validate ID --evidence TEXTE` | mémoire ; `trial` : procédures à l'essai et leur bilan |
+| `eval memory [--keep] [--out FICHIER]` | mesure avec et sans mémoire, mêmes cas, deux bases jetables (rapport dans `var/reports/`) |
+| `experiences` | épisodes construits par le noyau à la fin des tâches |
+| `health` | contrôle des invariants (à lancer après un test de longue durée) |
+| `pause [raison]` / `resume` / `clear-trip` | pause et disjoncteurs |
+| `journal [--tail N] [--verify]` / `anchor [--to TEXTE]` | journal chaîné et ancres |
+| `outbox [--read]` / `goals` / `tasks` | messages au propriétaire, listes |
+| `web [--port N] [--open]` | interface web du propriétaire (http://127.0.0.1:8770/ par défaut) |
+| `goal add TITRE [--check NOM] [--artifact CHEMIN] [--rationale T] [--priority N]` / `goal stop ID --reason T` | objectif déposé par vous, critères vérifiés par le noyau |
+| `url list` / `url add URL [--note T]` / `url remove URL` | adresses que Fred peut lire sans les avoir trouvées en recherche |
+| `invoice list` / `invoice add --provider P --start J --end J --amount M --reference R --evidence T` | factures des fournisseurs, rapprochées des coûts enregistrés |
+| `sandbox` / `web-reads` | disponibilité de la sandbox et dernières exécutions ; recherches et lectures web |
+
+Un identifiant peut être abrégé (au moins 6 caractères). Les commandes du propriétaire utilisent le rôle
+`fred_admin` ; le worker, le rôle `fred_worker`, qui ne peut ni décider une approbation, ni créer une
+demande hors des fonctions contrôlées, ni trancher une issue inconnue, ni modifier les réglages du
+propriétaire, les permissions, les plafonds ou le registre des dépenses.
+
+## Ce que la phase 2 ajoute
+
+- **Approbations** : effet externe = approbation à chaque fois ; la tâche attend, la boucle continue.
+  Après un refus, une demande comparable (même outil, même destinataire) est bloquée 7 jours ; au plus
+  5 demandes ouvertes et 5 par jour ; expiration après 72 h. Tout est tenu par la base.
+- **Exécutions idempotentes** : clé calculée par le noyau et transmise au canal ; la même demande
+  retrouve son exécution au lieu d'en créer une seconde. Crash ou délai pendant un effet externe :
+  état `unknown`, jamais de répétition automatique, alerte, et c'est vous qui tranchez.
+- **Outils de fichiers** confinés à `var/workspace` (chemins relatifs, taille et volume bornés).
+- **Mémoire** : faits, leçons et procédures citent leurs sources ; contradictions toujours présentées
+  ensemble ; rappel plein texte sous budget de tokens, pondéré par profil ; expériences construites par
+  le noyau sans LLM, leçons tirées en revue avec l'expérience pour source.
+- **Tranches contraignantes** : l'enveloppe du cycle tient dans ce qui reste de la tranche ; tranche
+  épuisée → objectif bloqué jusqu'à sa réévaluation en revue. Pas de « quitte ou double » après une
+  tranche ratée ; une tranche « réussie » exige une preuve enregistrée par le noyau.
+- **Trois objectifs permanents** : ordre de service selon les allocations décidées par Fred ;
+  répartition mesurée sur 30 jours ; au-delà de 70 % ou pour un objectif délaissé, justification exigée
+  en revue, sinon alerte.
+- **Garde-fous contre l'emballement** : quotas journaliers d'objectifs, de tâches et de souvenirs ;
+  alertes identiques regroupées ; réponses de pérennité obligatoirement sourcées.
+
+## Ce que la phase 3 ajoute
+
+- **Sandbox** (`sandbox_run`) : `podman run` dans `Fred-Lab`, image `python:3.13-slim` épinglée par
+  empreinte.
+  - Sans réseau, toutes capacités retirées, lecture seule hors de `/work`.
+  - Mémoire, CPU, processus et taille des fichiers bornés ; délai maximal.
+  - Les fichiers modifiés reviennent dans l'espace de travail.
+  - Un contrôle nommé qui passe d'un échec à une réussite devient une preuve `check_passed`. Un contrôle
+    qui réussit dès le départ ne prouve rien.
+  - Relancer la même commande sur un espace inchangé est refusé.
+- **Web** (`web_search`, `fetch_url`) : moteur et pages simulés (`tools/web_corpus.json`).
+  - Seules sont lisibles les adresses trouvées en recherche dans la même tâche racine, ou celles que vous
+    autorisez (`fred url add`).
+  - Tout contenu lu **contamine le cycle** : plus d'effet externe, de délégation ni de dépense jusqu'à la
+    fin du cycle. Une injection dans une page reste une donnée.
+- **Objectifs vérifiés** : vous déposez un objectif avec un contrôle ou un fichier attendu. Fred le
+  planifie, et le noyau constate lui-même le critère, sans LLM (preuve `criterion_met`).
+  - Une vérification indépendante (profil `verification`, dossier neuf, un seul outil
+    `submit_verdict`) juge les résultats ; une affirmation sans exécution ne compte pas.
+  - Le démonstrateur passe de bout en bout avec la vraie sandbox.
+- **Bascule de fournisseur** : modèle de secours dans la liste de routage ; un fournisseur en panne est
+  évité pour le reste du cycle. Si aucun ne répond, la tâche est reportée sans pénalité et la panne
+  devient un signal de pérennité.
+- **Factures** : vous saisissez les factures avec leur justificatif. Un écart au-delà de la tolérance
+  (10 % ou 0,50 €) devient un signal et une alerte, une seule fois par facture.
+- **Propositions de modification** : `inspect_source` puis `propose_change` (hypothèse, mesure, coût
+  maximal, condition de retour arrière), `propose_patch` (diff limité à `src`, `prompts` et
+  `migrations`), `run_change_tests`, puis `submit_change_for_evaluation`.
+  - Fred ne peut ni s'évaluer, ni se déployer. C'est le superviseur qui évalue, et vous qui décidez.
+  - Une proposition conçue après lecture du web est marquée.
+- **Battement de cœur** : chaque tour du worker est inscrit dans `worker_heartbeats` ; le superviseur
+  s'en sert pour relancer une version muette.
+- **`FRED_HOME`** : le code peut venir d'une version figée par le superviseur, tandis que la
+  configuration et les données restent dans ce dossier.
+
+## Ce que la phase 4 ajoute
+
+- **Procédures apprises sur preuves** (§8.3) : Fred déclare qu'il applique une procédure
+  (`apply_procedure`, avec ce qu'il en attend). À la fin de la tâche, le noyau tranche :
+  - réussite seulement si une preuve du noyau (`check_passed`, `criterion_met`) est postérieure à la
+    déclaration ; tâche échouée ou annulée : échec ; sinon, non concluant ;
+  - promotion automatique après 2 réussites dans 2 tâches racines différentes, et deux fois plus de
+    réussites que d'échecs ; réfutation quand 2 des 3 dernières applications échouent ;
+  - faits et hypothèses : validation par vous seul. Un candidat écrit par un sous-agent reste visible
+    dans sa seule tâche racine. La base est l'arbitre (`memory_set_status`), le refus est journalisé.
+- **Escalade de modèle** (AT-25) : vers la cible fixée dans `[routing.escalation]`, une fois par tâche
+  au plus. Déclencheurs vérifiables seulement : sortie invalide après la relance corrective, ou rejet par
+  la vérification indépendante. Au-delà de `max_escalations_per_day` par profil : disjoncteur et alerte.
+- **Mesure de la mémoire** (`fred eval memory`) : mêmes cas, deux bases jetables, avec et sans rappel.
+  La réussite est le `criterion_met` du noyau, la règle de décision est écrite avant la mesure. Avec le
+  LLM simulé, le rapport vérifie l'outil de mesure, pas le gain d'un vrai modèle (il le dit).
+- **Plafond de tranche par domaine** : `check_stage` lit `supervisor.autonomy_caps`, tenu par le
+  superviseur d'après des issues qu'il vérifie lui-même (paliers, décision D17).
+- **Passerelle** (facultative) : avec `[inference] gateway_url`, tout appel LLM et toute lecture web
+  passent par `fred-admin gateway serve`. Le superviseur réserve et engage le coût, place votre directive
+  en tête, borne la sortie et journalise. Sans réglage : LLM simulé dans le processus, comme avant.
+
+### Le superviseur
+
+```powershell
+..\fred-supervisor\fred-admin.cmd init
+```
+
+Voir `..\fred-supervisor\README.md`. `init` déplace les tables du propriétaire dans un schéma
+`supervisor` où Fred ne peut rien écrire, puis enregistre la copie de base du code. Fred continue de
+fonctionner tel quel.
+
+**Après `fred init --reset`, relancez `fred-admin init`** : la base recréée n'a plus de schéma
+`supervisor`.
+
+**Passage en phase 4 d'une base existante** : `fred init` applique la migration 005 (utilisations des
+souvenirs, règle de promotion, cibles d'escalade), puis `fred-admin init` ajoute les tables du
+superviseur de phase 4 et complète `supervisor.toml`.
+
+## Tests
+
+```powershell
+.\.venv\Scripts\python -m pytest
+```
+
+162 tests sur une base dédiée `fred_test`, vidée avant chaque test (quelques minutes). PostgreSQL doit
+tourner (`fred db start`) : sinon presque tous les tests sont **ignorés** (« s »), pas réussis.
+Onze d'entre eux portent sur l'interface web (jeton, hôte, en-têtes, décisions, worker, port exclusif,
+pages Autonomie et Apprentissage). Les tests marqués `real_sandbox` lancent de vrais conteneurs : comptez une à deux
+minutes de plus. Pour les exclure : `pytest -m "not real_sandbox"`.
+Phase 1 : AT-02, 04, 05, 08, 12, 13, 15 à 19, 21 à 24, 31 à 35, 37, 41, 45 à 54, plus AT-55, 56, 58 et
+les scénarios hostiles. Phase 2 : AT-03, 07, 09, 11, 14, 38, 39, 40 et 44 (adaptés au mémo), le jeu
+fixe de requêtes de rappel, et une version comprimée du test d'endurance. Phase 3 :
+
+- AT-01, AT-06, AT-10, AT-20, AT-36 et AT-42 ;
+- l'isolement de la sandbox (réseau, droits, écriture, ressources) ;
+- le démonstrateur (variantes A et B, vérification indépendante) ;
+- AM-01, AM-02 et AM-07 côté Fred.
+
+Phase 4 : promotion et réfutation sur preuves, visibilité des candidats de sous-agent, AT-25
+(escalade et disjoncteur), mesure de la mémoire, passage par la passerelle, page Apprentissage.
+
+Les tests du superviseur (SV-01 à 12 ; AM-02 à 06, 08, 10 à 12 ; paliers et calibration) sont dans
+`..\fred-supervisor`.
+
+**Test de 72 h de la phase 3** (à lancer vous-même) : `fred-admin start`, puis `fred-admin watch`
+pendant 72 h, avec un objectif déposé (`fred goal add … --check …`). Vérifiez ensuite `fred health`,
+`fred journal --verify` et `fred-admin registry verify`.
+
+**Test de 24 h** (à lancer vous-même) : `fred run` dans un terminal pendant 24 h, en décidant les
+approbations au fil de l'eau, puis `fred health` et `fred journal --verify`. Avec le LLM simulé, Fred
+se met vite au repos : le test vérifie surtout que rien ne dérive (baux, revues, enveloppes, journal).
+
+## Organisation
+
+```text
+config/fred.toml              budgets, limites, scheduler, politique, approbations, mémoire, prix simulés
+prompts/central_directive.v1.md
+migrations/001_schema.sql     phase 1 : tables, rôles, droits, journal chaîné, fonctions budgétaires
+migrations/002_phase2.sql     phase 2 : réglages du propriétaire, demandes, règle des tranches
+migrations/003_phase3.sql     phase 3 : exécutions sandbox, lectures web, critères, factures, adresses
+migrations/004_selfmod.sql    phase 3 : propositions de modification, artefacts, battements de cœur
+migrations/005_phase4.sql     phase 4 : utilisations des souvenirs, promotion sur preuves, cibles d'escalade
+src/fred/
+  cli.py, owner.py (actions du propriétaire, partagées par la CLI et le web),
+  bootstrap.py, devdb.py, settings.py, db.py, journal.py, contracts.py
+  web/        server (serveur local, API), static/ (page, styles, script)
+  core/       tasks, scheduler, context, cycle, executions, approvals, guards, health,
+              first_start, continuity, criteria, verification, worker
+  sandbox/    runner (podman dans WSL, ou désactivée), entry (lancement dans le conteneur)
+  policy/     engine (refus par défaut), budget (façade des fonctions de la base)
+  economics/  snapshot, assessment, stages (tranches), balance (trois objectifs)
+  memory/     sources, recall (rappel plein texte), experiences
+  inference/  pricing, fake (LLM simulé : scripté et démonstration), gateway (client de la passerelle)
+  learning/   promotion sur preuves, memory_eval (mesure avec et sans mémoire)
+  tools/      base, registry (registre fermé), files (espace de travail), channel (canal simulé),
+              sandbox (sandbox_run), web (recherche et lecture simulées), selfmod (propositions)
+tests/
+```
+
+## Ce qui reste pour la suite
+
+- Pas de vrai LLM : il faut d'abord choisir les fournisseurs (D6).
+- Pas de vrai canal de messages : canal simulé par fichiers tant que D9 n'est pas tranchée.
+- Pas de vrai web : la passerelle de sortie existe (refus par défaut, règles par destination), mais aucun
+  connecteur réseau n'est branché ; il faut un fournisseur de recherche.
+- Isolement : Fred tourne sous votre compte Windows, avec une base en « trust ». Le schéma
+  `supervisor` arrête le rôle `fred_worker`, pas un programme modifié qui changerait de rôle.
+  Pour durcir : authentification scram, compte Windows séparé, et Fred et l'évaluateur en conteneur.
+  Ce sont des réglages système, à faire avec votre accord.
+- Le déploiement automatique du superviseur est écrit mais **verrouillé** tant que l'isolement n'est
+  pas vérifié (règle « trust », même compte Windows). Il exige aussi 10 déploiements décidés par vous
+  (calibration, D19).
+- Les mesures de la phase 4 (mémoire, paliers, calibration des coûts) ne disent rien d'un vrai modèle
+  tant que le LLM est simulé.
+- Phases 5 et suivantes de la spécification.
+
+## Écarts assumés par rapport à la spécification
+
+- Migrations en SQL numérotées (`migrations/`) plutôt qu'Alembic.
+- **AT-40 / AT-44** : le mémo V2.5.1 donne trois objectifs d'importance égale et laisse Fred choisir
+  les parts. Pas de plafond sur la pérennité ; à la place : ordre de service équitable, rapport de
+  répartition et justification exigée. Le seuil (70 % sur 30 jours) est provisoire : **décision D24 à
+  trancher**.
+- **D7** : la lecture de l'espace de travail (`effect:local_read`) est accordée d'office, comme le
+  propose l'annexe B ; `fred revoke` la retire.
+- **D9** : canal de messages simulé (fichiers JSON dans `var/outgoing/`), idempotent par clé.
+- Table `artifacts` : les fichiers écrits par les tâches y sont aussi enregistrés (preuve et contrôle
+  d'acceptation).
+- Authentification « trust » limitée à localhost : réglage de développement, à durcir avant toute
+  exploitation.
+
+## Si vous recréez l'environnement virtuel
+
+Le dossier `src` est rendu importable par un fichier `fred-src.pth` placé dans `.venv`. Après une
+recréation de `.venv`, réinstallez les dépendances et remettez ce fichier, ou installez le projet :
+`.\.venv\Scripts\python -m pip install -e .[dev]`.

@@ -1,0 +1,181 @@
+# Fred — configuration du propriétaire (spécification V2.5.1, annexe B).
+# Les montants sont en euros. Valeurs d'exemple, à valider avant le branchement d'un vrai LLM (D6, D16).
+
+[database]
+host = "127.0.0.1"
+port = 5433
+name = "fred"
+admin_user = "fred_admin"
+worker_user = "fred_worker"
+superuser = "postgres"
+
+[budgets]
+total = { per_month = 50.00 }                                     # enveloppe unique (D1, D4)
+llm_api = { per_cycle = 0.25, per_day = 0.66, per_month = 20.00 }  # per_month : D1 ; le reste : D16
+search_api = { per_day = 0.20, per_month = 5.00 }
+hosting = { per_month = 10.00 }
+purchase = { per_tx = 50.00 }
+messaging = { per_tx = 0.05, per_day = 0.20, per_month = 2.00 }   # canaux payants : exemple (D9 ouverte)
+
+[limits]
+max_llm_calls_per_cycle = 6
+max_tool_calls_per_cycle = 12
+max_cycle_seconds = 300
+max_output_tokens = 2048
+max_escalations = 1               # par tâche (§3.4) ; déclencheurs vérifiables seulement
+max_escalations_per_day = 20      # disjoncteur par profil (§3.7) : au-delà, escalade coupée et alerte
+lease_seconds = 300
+max_attempts = 3
+
+[scheduler]                       # §6.8
+pacing_advance_cycles = 2
+min_reviews_per_day = 1
+stagnation_cycles = 3
+max_cycles_between_reviews = 10
+rest_min_minutes = 10
+rest_max_minutes = 1440
+backoff_base_minutes = 10
+review_default_minutes = 60
+idle_poll_seconds = 5
+
+[first_start]                     # §6.1
+max_cycles = 2
+first_stage_max_eur = 1.00
+failure_review_delay_minutes = 60
+
+[finance]                         # §6.9
+snapshot_max_tokens = 200
+
+[policy]
+# annexe B (D7 ouverte) ; sandbox_exec et network_read : phase 3 ; external_write : approbation à chaque fois
+allowed_effects = ["internal", "local_read", "sandbox_exec", "network_read"]
+forbidden = ["financial_trade", "withdrawal", "captcha_solving",
+             "self_replication", "host_persistence", "deployment_change"]
+
+[approvals]                       # §7.3 ; valeurs d'exemple
+ttl_hours = 72                    # une demande sans décision expire
+cooldown_days = 7                 # carence après un refus, par catégorie (outil + destinataire)
+max_open = 5
+max_per_day = 5
+
+[permissions]                     # demandes de permission (§6.6 règle 4)
+cooldown_days = 14
+max_requests_per_day = 3
+
+[guards]                          # garde-fous contre l'emballement (AT-38)
+max_goals_per_day = 10
+max_tasks_per_day = 30
+max_memories_per_day = 50
+alert_dedup_hours = 24
+
+[workspace]                       # fichiers de Fred (effets internal et local_read)
+dir = "var/workspace"
+max_file_bytes = 200000
+max_total_bytes = 20000000
+max_read_bytes = 50000
+
+[sandbox]                         # §7.5 : conteneur sans réseau, non root, lecture seule hors de /work
+runner = "podman_wsl"             # "podman_wsl" (distribution WSL + podman sans droits root) ou "disabled"
+distro = "Fred-Lab"
+image = "docker.io/library/python@sha256:e123d49d13f666b842ae2b925bf30703910481c67c89edc0a6b42e09d2b2168d"
+image_label = "python:3.13-slim"
+default_timeout_seconds = 60
+max_timeout_seconds = 300
+memory_mb = 512                   # espace d'adressage du programme
+cpu_seconds = 60
+max_processes = 256
+max_file_mb = 20
+max_output_chars = 20000          # conservés en base ; 4000 renvoyés au LLM
+per_day = 200
+work_dir = "var/sandbox"          # fichiers de contrôle de chaque exécution, effacés ensuite
+
+[web]                             # recherche et lecture d'URL ; contamine le cycle (§7.2)
+provider = "simulated"            # moteur et pages de test locaux ; "gateway" : lecture par la passerelle du superviseur
+search_per_day = 50
+fetch_per_day = 100
+max_results = 5
+max_bytes = 2000000
+max_chars_to_llm = 6000
+search_cost_eur = 0.002           # prix fictif, réservé sur search_api comme le serait un vrai service
+seen_url_days = 7                 # une URL vue en recherche reste lisible 7 jours dans la même tâche racine
+
+[invoices]                        # rapprochement avec les factures des fournisseurs (§6.9)
+tolerance_pct = 10.0
+tolerance_eur = 0.50
+
+[channels]                        # canal simulé (fichiers dans outgoing_dir) tant que D9 n'est pas tranchée
+outgoing_dir = "var/outgoing"
+message_cost_eur = 0.0
+cost_category = "messaging"
+
+[stages]                          # tranche contraignante (§6.10, phase 2)
+min_remaining_eur = 0.02          # en dessous, la tranche est considérée comme épuisée
+
+[balance]                         # équilibre des trois objectifs permanents (mémo V2.5.1 ; seuil : D24 ouverte)
+window_days = 30
+max_share = 0.70                  # au-delà, la revue doit justifier la répartition
+min_total_eur = 0.50              # pas de signal tant que la dépense de la période est plus faible
+
+[memory]                          # rappel plein texte (§5.5)
+default_token_budget = 600
+recency_half_life_days = 30
+
+[memory.profiles.planning]
+token_budget = 600
+weights = { lesson = 1.0, fact = 0.9, procedure = 0.8, hypothesis = 0.5, experience = 0.9 }
+
+[memory.profiles.reflection]
+token_budget = 800
+weights = { lesson = 1.0, hypothesis = 0.9, experience = 1.0, fact = 0.7, procedure = 0.6 }
+
+[memory.profiles.development]
+token_budget = 800
+weights = { procedure = 1.0, lesson = 0.9, fact = 0.8, experience = 0.8, hypothesis = 0.4 }
+
+[memory.profiles.research]
+token_budget = 800
+weights = { fact = 1.0, hypothesis = 0.8, lesson = 0.7, experience = 0.6, procedure = 0.5 }
+
+[continuity]                      # §6.6
+budget_pressure_ratio = 0.20      # signal quand il reste moins de 20 % du budget LLM du mois
+low_consumption_review_minutes = 240
+max_llm_assessments_per_signal_per_day = 1
+service_failure_streak = 3
+
+[models.main]                     # LLM simulé de la phase 1 ; prix fictifs, en euros par million de tokens
+provider = "fake"
+model_id = "fake-1"
+currency = "EUR"
+input_per_mtok = 3.00
+output_per_mtok = 15.00
+pricing_version = "fake-2026-12"
+
+[models.fallback]                 # modèle de secours chez un autre fournisseur (§6.7) ; simulé tant que D6 est ouverte
+provider = "fake-b"
+model_id = "fake-b-1"
+currency = "EUR"
+input_per_mtok = 4.00
+output_per_mtok = 16.00
+pricing_version = "fake-2026-12"
+
+[models.light]                    # modèle économique (§3.4) : n'entre dans le routage qu'après mesure (§3.5)
+provider = "fake"
+model_id = "fake-light-1"
+currency = "EUR"
+input_per_mtok = 0.80
+output_per_mtok = 4.00
+pricing_version = "fake-2026-12"
+
+[routing]                         # modèles autorisés, dans l'ordre ; copié dans routing_policy par fred init
+default = ["main", "fallback"]
+provider_retry_minutes = 15       # aucun modèle autorisé ne répond : la tâche est reportée
+
+[routing.escalation]              # escalade à un niveau (AT-25) : modèle de départ -> cible, copiée par fred init
+light = "main"                    # sans effet tant que « light » n'est pas dans les modèles autorisés d'un profil
+
+[inference]                       # phase 4 : passerelle LLM du superviseur (fred-admin gateway)
+gateway_url = ""                  # vide : LLM simulé dans le processus ; "http://127.0.0.1:8790" : passerelle
+
+[prompts]
+central_directive = "central_directive.v1.md"
+version = "v1"

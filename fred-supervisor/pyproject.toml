@@ -1,0 +1,16 @@
+[project]
+name = "fred-supervisor"
+version = "1.0.0"
+description = "Superviseur de Fred (V2.5) : contrôle, versions, sauvegardes, évaluation, déploiement, registre"
+requires-python = ">=3.12"
+dependencies = ["psycopg[binary]>=3.2"]
+
+[project.scripts]
+fred-admin = "fred_supervisor.cli:main"
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+where = ["src"]

@@ -1,0 +1,297 @@
+"""Contrats de Fred (spécification V2.5.1, §4.2)."""
+
+from dataclasses import dataclass
+from datetime import datetime
+from enum import StrEnum
+
+from pydantic import BaseModel, ConfigDict, Field
+from typing import Literal, Any, Protocol
+
+from uuid import UUID
+
+class TaskState(StrEnum):
+    CREATED = "created"
+    READY = "ready"
+    RUNNING = "running"
+    WAITING_APPROVAL = "waiting_approval"
+    RETRY_WAIT = "retry_wait"
+    SUCCEEDED = "succeeded"
+    FAILED = "failed"
+    CANCELLED = "cancelled"
+
+
+class TaskProfile(StrEnum):
+    PLANNING = "planning"
+    REFLECTION = "reflection"
+    DEVELOPMENT = "development"
+    RESEARCH = "research"
+    MEMORY = "memory"
+    COMMUNICATION = "communication"
+    FINANCE = "finance"
+    VERIFICATION = "verification"
+
+class EffectClass(StrEnum):
+    INTERNAL = "internal"
+    LOCAL_READ = "local_read"
+    SANDBOX_EXEC = "sandbox_exec"
+    NETWORK_READ = "network_read"
+    DELEGATE = "delegate"
+    EXTERNAL_WRITE = "external_write"
+    FINANCIAL = "financial"
+    PERMISSION_CHANGE = "permission_change"
+
+class RecordKind(StrEnum):
+    FACT = "fact"
+    HYPOTHESIS = "hypothesis"
+    LESSON = "lesson"
+    PROCEDURE = "procedure"
+
+class RecordStatus(StrEnum):
+    CANDIDATE = "candidate"
+    VALIDATED = "validated"
+    REFUTED = "refuted"
+    OBSOLETE = "obsolete"
+
+
+class Money(BaseModel):
+    model_config = ConfigDict(
+        frozen=True
+    )
+    micros : int
+    currency : Literal["EUR", "USD"]
+
+
+class ActorContext(BaseModel):
+    trace_id : UUID
+    task_id : UUID
+    root_task_id : UUID
+
+    depth : int = 0
+    mandate_id : UUID | None = None
+    capabilities : frozenset[str] | None = None
+    tainted : bool = False
+
+class ModelChoice(BaseModel):
+    model_key : str
+    provider : str
+    model_id : str
+    params : dict[str, Any]
+    escalation_level : int = 0
+    reason : str
+
+class SelectionConstraints(BaseModel):
+    max_effect : EffectClass
+    context_tokens : int
+    budget_left : Money
+    latency : Literal["interactive", "normal", "batch"] = "normal"
+    exclude_model_keys : frozenset[str] = frozenset()
+    escalation_level : int = 0
+
+class ModelSelector(Protocol):
+
+    def select(self, profile : TaskProfile, constraints : SelectionConstraints) -> ModelChoice:
+        ...
+
+
+class ToolSpec(BaseModel):
+    name : str
+    description : str
+    input_schema : dict[str, Any]
+
+
+class ToolCallRequest(BaseModel):
+    call_id : str
+    tool : str
+    arguments : dict[str, Any]
+
+
+class LLMUsage(BaseModel):
+    input_tokens : int
+    output_tokens : int
+    cache_read_tokens : int = 0
+    cache_write_tokens : int = 0
+
+class LLMRequest(BaseModel):
+    profile : TaskProfile
+    prompt_version : str
+    system_blocks : list[str]
+    tools : list[ToolSpec]
+    messages : list[dict[str, Any]]
+    max_output_tokens : int
+    timeout_s : float
+
+class LLMResponse(BaseModel):
+    text : str | None
+    tool_calls : list[ToolCallRequest]
+    stop_reason : Literal["end_turn", "tool_use", "max_tokens", "refusal", "other"]
+    usage : LLMUsage
+    model_id : str
+    provider_request_id : str | None
+
+class LLMClient(Protocol):
+
+    def max_cost(self, request: LLMRequest, choice: ModelChoice) -> Money:
+        ...
+
+    def complete(self, request: LLMRequest, choice: ModelChoice) -> LLMResponse:
+        ...
+
+class ContextBuilder(Protocol):
+
+    def build(self, task: "Task", cycle: "Cycle", choice: ModelChoice, actor: ActorContext) -> LLMRequest:
+        ...
+
+class ToolArgs(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    reason : str
+    expected_result: str
+
+class ToolResult(BaseModel):
+    status : Literal["succeeded", "failed", "unknown"]
+    data : dict[str, Any] | None = None
+    error_code : str | None = None
+    output_ref : str | None = None
+    untrusted_content : bool = False
+    cost : Money | None = None
+
+class Tool(Protocol):
+    name : str
+    version : str
+    effect : EffectClass
+    idempotent : bool
+    input_model : type[ToolArgs]
+
+    def run(self, args: ToolArgs, actor: ActorContext) -> ToolResult:
+        ...
+
+
+# ---------------------------------------------------------------------------
+# Suite des contrats (V2.4, V2.5.1 et mémo V2.5.1), ajoutée pour la phase 1
+# ---------------------------------------------------------------------------
+
+class GoalDomain(StrEnum):            # trois objectifs permanents (mémo V2.5.1)
+    PROJECT = "project"
+    IMPROVEMENT = "improvement"
+    CONTINUITY = "continuity"
+
+
+class Decision(StrEnum):
+    ALLOW = "allow"
+    DENY = "deny"
+    NEEDS_APPROVAL = "needs_approval"
+
+
+@dataclass(frozen=True)
+class PolicyVerdict:
+    decision: Decision
+    reason: str
+    permission_id: UUID | None = None
+    approval_id: UUID | None = None
+
+
+class ReservationKind(StrEnum):       # vérifié par budget_reserve (§5.6)
+    CYCLE_ENVELOPE = "cycle_envelope"
+    MANDATE_ENVELOPE = "mandate_envelope"
+    STAGE_ENVELOPE = "stage_envelope"
+    CALL = "call"
+    EXPENSE = "expense"
+
+
+class CycleOutcome(StrEnum):          # mesuré par le noyau, jamais déclaré par le LLM
+    PROGRESS = "progress"
+    NO_PROGRESS = "no_progress"
+    REST = "rest"
+    ERROR = "error"
+    BUDGET_STOP = "budget_stop"
+    PAUSED = "paused"
+
+
+class EvidenceKind(StrEnum):          # preuves de progrès (§6.8)
+    SUBTASK_SUCCEEDED = "subtask_succeeded"
+    ARTIFACT_NEW = "artifact_new"
+    CHECK_PASSED = "check_passed"
+    CRITERION_MET = "criterion_met"
+    EXTERNAL_METRIC = "external_metric"
+
+
+class ProgressEvidence(BaseModel):
+    kind: EvidenceKind
+    fingerprint: str
+    ref: str
+
+
+class SchedulingVerdict(BaseModel):
+    may_open: bool
+    run_after: datetime | None = None
+    reason: Literal["ok", "pacing", "operating_reserve", "needs_review", "paused"] = "ok"
+
+
+class FinancialSnapshot(BaseModel):   # calculé depuis les registres (§6.9)
+    observed_at: datetime
+    llm_month_ceiling: Money
+    llm_month_committed: Money
+    llm_month_open_exposure: Money
+    llm_month_available: Money
+    total_month_ceiling: Money
+    total_month_available: Money
+    operating_reserve: Money
+    pacing_allowed_now: Money
+    spent_today: Money
+    next_pacing_time: datetime | None
+    daily_burn_7d: Money | None
+    runway_days: float | None
+    goal_committed: Money | None
+    stage_ceiling: Money | None
+    verified_income_month: Money
+    cycle_committed: Money | None = None   # dépense déjà engagée dans l'enveloppe du cycle en cours
+    cycle_envelope: Money | None = None
+    by_objective: dict[str, Money] = {}
+    notes: list[str] = []
+
+
+class ProjectDecision(StrEnum):       # état du cycle de vie d'un projet, pas une stratégie
+    EXPLORE = "explore"
+    CONTINUE = "continue"
+    REDUCE_SCOPE = "reduce_scope"
+    PIVOT = "pivot"
+    DEFER = "defer"
+    STOP = "stop"
+    REQUEST_AUTHORIZATION = "request_authorization"
+
+
+class CostRange(BaseModel):           # trois valeurs, aucune probabilité (invariant 8)
+    model_config = ConfigDict(extra="forbid")
+    low: Money
+    central: Money
+    high: Money
+
+
+class StagePlan(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    goal: str
+    max_cost: Money
+    success_condition: str
+    stop_condition: str
+    deadline: datetime
+
+
+class GainScenario(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    case: Literal["unfavorable", "central", "favorable"]
+    nature: Literal["revenue", "margin", "net_profit", "non_monetary"]
+    amount: Money | None = None
+    description: str
+
+
+class ProjectAssessment(BaseModel):   # rédigé par le LLM : donnée non fiable, validée puis versionnée
+    model_config = ConfigDict(extra="forbid")
+    value_hypothesis: str
+    evidence: list[str]
+    next_stage: StagePlan
+    remaining_cost: CostRange
+    horizon_days: int = Field(gt=0)
+    gains: list[GainScenario]
+    assumptions: list[str]
+    unknowns: list[str]
+    decision: ProjectDecision
+    alternatives: list[str]
