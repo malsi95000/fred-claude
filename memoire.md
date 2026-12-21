@@ -1,6 +1,6 @@
 # Mémoire de Claude sur le projet Fred
 
-Copie de la mémoire persistante de Claude Code pour ce projet (dernière modification : 2026-12-21 21:32). Elle est
+Copie de la mémoire persistante de Claude Code pour ce projet (dernière modification : 2026-12-21 21:39). Elle est
 regénérée par `enregistrer.py` à chaque enregistrement sur le premier ordinateur.
 
 Sur un autre ordinateur, demandez à Claude de lire ce fichier et de recréer un fichier de mémoire par section :
@@ -17,7 +17,7 @@ metadata:
   node_type: memory
   type: project
   originSessionId: 2baffcb9-b5a2-42d2-8dde-58ab3511bbc9
-  modified: 2026-12-21T20:32:25.284Z
+  modified: 2026-12-21T20:39:30.319Z
 ---
 
 Fred is the user's autonomous software agent project: Python + PostgreSQL kernel, LLM behind an adapter, documented in French. The user co-designs it with ChatGPT, relays each assistant's answers to the other, and arbitrates.
@@ -99,9 +99,14 @@ Supervisor in Desktop\fred-supervisor (package fred_supervisor, never imports fr
 - Fred: migration 005_phase4 (memory_uses, memory_declare_use/resolve_uses/use_stats, promotion ≥2 successes in ≥2 roots and ≥2×failures, refutation 2 of last 3; routing_policy.escalate_to; schema 5); tool apply_procedure; learning/ (resolve_and_promote after each cycle, memory_eval: `fred eval memory`, fake LLM labelled); escalation AT-25 (max 1 per task, breaker per profile/day); check_stage reads supervisor.autonomy_caps; optional `[inference] gateway_url` (inference/gateway.py); `memory trial`; web page "Apprentissage" (/api/learning, owner.learning_view).
 - Supervisor: sql/002_phase4.sql; performance.py (goal snapshots, own verification incl. podman rerun of checks, Wilson 95 %, tiers 2/5/15 € from supervisor.toml); gateway.py (`gateway serve` on 127.0.0.1:8790, LLM + egress, deny by default, `egress allow`); autodeploy.py (`fred-admin autodeploy`, calibration 10 owner deployments, isolation lock = no pg_hba trust rule + `[isolation] fred_windows_user` ≠ current user, logged once); watch runs performance + autodeploy rounds.
 - 2026-12-08, with the user's OK ("Oui, migre-la"): backup `fred-20261208T011831134792Z.dump` (in %LOCALAPPDATA%\fred-supervisor\backups), rehearsal on a restored copy (all green, copy dropped), then `fred init` (005 → schema 5) and `fred-admin init` (registry anchor n°7) on the real DB; health, journal, registry OK; 6 goals, 3 tasks kept. Then ("Oui, enregistre-la"): I added `fred-admin release activate HASH` (deploy.activate_release: Fred stopped, release integrity, release's own `fred health` on the real DB, sets `active` only; `last_healthy` stays as fallback), recorded release 36b4e1cb… (phase 4) and activated it; registry intact (seq 11). Fallback last_healthy = base a7469745… (phase-3 code). Reference suite frozen the same day (785b2ecfd46b1dae, 20 test files); rehearsal leftovers in var/workspace removed.
-- Local repo Desktop\fred-claude (2026-12-08, "créer un repo fred-claude et enregistre ton travail", then "laisse tomber, commit juste"): holds only .git, README.md and enregistrer.py/.cmd. The script builds commits with fred/ and fred-supervisor/ from the real folders (temp index + read-tree --prefix, sparse-checkout so they aren't checked out), with no copy. First commit ae7fa77 (126 files). No GitHub remote: the user dropped that because the built-in browser wasn't signed in to GitHub (gh CLI not installed). Desktop\fred's own git repo (user's "first commit") untouched.
+- Repo Desktop\fred-claude (created 2026-12-08, first commit ae7fa77). Since 2026-12-21 also on GitHub as private https://github.com/malsi95000/fred-claude, remote `origin` (user: "Met sur github sur malsi95000 au nom de fred-claude ... c'est pour reprendre sur un autre pc"; the user created the empty repo, push goes through Git Credential Manager; gh CLI not installed). On this PC the code stays in Desktop\fred and Desktop\fred-supervisor: enregistrer.py builds commits with fred/ and fred-supervisor/ from those folders (temp index + read-tree --prefix, sparse-checkout so they aren't checked out), regenerates memoire.md from this memory (only fred-agent-project, feedback-fewer-questions, user-profile), then pushes. The root also holds:
+  - docs/: fred-par-claude.md (export of the Claude Doc) + architecture.png, spec v2.5.1 + history, cadrage, Claude's design replies;
+  - REPRENDRE.md: new-PC setup guide;
+  - transfert/: DB dump of 2026-12-21, supervisor home copy, fred var/reports, restaurer.py (tested on a throwaway DB);
+  - .gitattributes `transfert/** -text`, because release hashes need exact bytes.
+  On another PC it is an ordinary clone (plain git add/commit/push). Desktop\fred's own git repo (user's "first commit") untouched.
 - Gotcha: `FRED_DB_NAME` changes only the DB; `fred run` still writes into the real var/workspace (the rehearsal's leftovers there were removed on 2026-12-08).
-- 2026-12-08: second commit 73668b2 (pyproject description "phases 1 à 4", fred-claude README now says local-only). Full French write-up of everything done, with choices and reasons, as a Claude Doc: https://claude.ai/artifact/5o9BvfuSfqvrS35GCCqg5z (architecture diagram + one comment asking whether the 72 h test or D6 comes first).
+- 2026-12-08: second commit 73668b2 (pyproject description "phases 1 à 4"). Full French write-up of everything done, with choices and reasons, as a Claude Doc: https://claude.ai/artifact/5o9BvfuSfqvrS35GCCqg5z (architecture diagram + one comment asking whether the 72 h test or D6 comes first).
 - Tests after Phase 4: Fred 162, supervisor 72. If PostgreSQL is down (after a reboot), pytest reports mostly "s" (skipped) with exit 0: check `fred db status` before trusting a green run. The memory eval neutralizes time-of-day budget pacing (`pacing_advance_cycles`), which otherwise deferred the last case at night.
 - Gotcha: Bash heredocs mangle backslashes (`\\n`, `\\f`); write Python edit scripts with the Write tool or use Edit.
 
