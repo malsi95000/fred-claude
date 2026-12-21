@@ -1,0 +1,64 @@
+# Réglages du superviseur de Fred (hors de la zone de Fred)
+[fred]
+repo = 'C:\\Users\\malsi\\Desktop\\fred'
+python = 'C:\\Users\\malsi\\Desktop\\fred\\.venv\\Scripts\\python.exe'
+
+[database]
+host = '127.0.0.1'
+port = 5433
+name = 'fred'
+admin_user = 'fred_admin'
+superuser = 'postgres'
+
+[watch]
+heartbeat_timeout_seconds = 120
+canary_seconds = 60
+max_restarts = 3
+
+# Phase 4. Paliers d'autonomie : définis par vous, activés par le superviseur sur des preuves qu'il
+# vérifie lui-même (activation automatique, D17). Plafonds et bornes inférieures croissants.
+[autonomy]
+window_days = 90
+min_stage_ratio = 0.25
+max_pending_days = 60
+
+[[autonomy.tiers]]
+tier = 0
+label = 'départ'
+max_stage_eur = 2.0
+min_observations = 0
+min_lower_bound = 0.0
+
+[[autonomy.tiers]]
+tier = 1
+label = 'fiable'
+max_stage_eur = 5.0
+min_observations = 5
+min_lower_bound = 0.5
+
+[[autonomy.tiers]]
+tier = 2
+label = 'éprouvé'
+max_stage_eur = 15.0
+min_observations = 15
+min_lower_bound = 0.7
+
+# Contrôles relancés par le superviseur (même image épinglée que la sandbox de Fred)
+[checks]
+distro = 'Fred-Lab'
+image = 'docker.io/library/python@sha256:e123d49d13f666b842ae2b925bf30703910481c67c89edc0a6b42e09d2b2168d'
+
+# Passerelle LLM et de sortie (fred-admin gateway)
+[gateway]
+host = '127.0.0.1'
+port = 8790
+max_output_tokens = 4096
+
+# Calibration (D19) : changements revus par vous avant tout déploiement automatique
+[deploy]
+calibration_changes = 10
+
+# Isolement : compte Windows dédié sous lequel tourne Fred (vide = même compte que vous). Le déploiement
+# automatique reste verrouillé tant que ce compte n'existe pas ou que PostgreSQL accepte « trust ».
+[isolation]
+fred_windows_user = ''

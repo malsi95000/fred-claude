@@ -1,0 +1,24 @@
+{
+  "ref": "fred-20261221T203055974936Z.dump",
+  "db": "fred",
+  "at": "20261221T203055974936Z",
+  "bytes": 188155,
+  "reason": "manuelle",
+  "integrity": {
+    "version": 1,
+    "tables": {
+      "memory_records": {
+        "count": 0,
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      "goals": {
+        "count": 6,
+        "sha256": "ac632a8731be21704f688bdf3ffdfe65c568d599e0987a89c6dfe88f6c2f769d"
+      },
+      "tasks": {
+        "count": 3,
+        "sha256": "5d420f4b235b07cf57ca6655dce551ea80c0f7f4d514c8e6ac92a76934bc4297"
+      }
+    }
+  }
+}

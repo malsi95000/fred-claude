@@ -1,0 +1,124 @@
+{
+  "kind": "memory_eval",
+  "at": "2026-12-06T15:58:01+00:00",
+  "llm": "simulé (fake-1, ProcedureFollowingFakeLLM)",
+  "warning": "LLM simulé : ce rapport vérifie l'outil de mesure et le chemin complet de la mémoire (rappel, déclaration, preuve, coût). Il ne mesure pas le gain d'un vrai modèle.",
+  "rule": "Gain retenu si, sur les mêmes cas, le taux de réussite vérifiée avec la mémoire est au moins égal à celui sans la mémoire, et que l'un des deux s'améliore : taux de réussite plus élevé, ou coût par réussite plus bas.",
+  "with_memory": {
+    "cases": 6,
+    "verified_successes": 6,
+    "success_rate": 1.0,
+    "llm_calls": 6,
+    "cost_eur_micros": 214338,
+    "cost_per_success_eur_micros": 35723,
+    "per_case": [
+      {
+        "case": "ventes",
+        "task_state": "succeeded",
+        "verified": true,
+        "llm_calls": 1,
+        "cost_eur_micros": 35508,
+        "procedure_uses": 1
+      },
+      {
+        "case": "sauvegarde",
+        "task_state": "succeeded",
+        "verified": true,
+        "llm_calls": 1,
+        "cost_eur_micros": 35580,
+        "procedure_uses": 1
+      },
+      {
+        "case": "modifications",
+        "task_state": "succeeded",
+        "verified": true,
+        "llm_calls": 1,
+        "cost_eur_micros": 35751,
+        "procedure_uses": 1
+      },
+      {
+        "case": "fournisseurs",
+        "task_state": "succeeded",
+        "verified": true,
+        "llm_calls": 1,
+        "cost_eur_micros": 36336,
+        "procedure_uses": 1
+      },
+      {
+        "case": "budget",
+        "task_state": "succeeded",
+        "verified": true,
+        "llm_calls": 1,
+        "cost_eur_micros": 35667,
+        "procedure_uses": 1
+      },
+      {
+        "case": "installation",
+        "task_state": "succeeded",
+        "verified": true,
+        "llm_calls": 1,
+        "cost_eur_micros": 35496,
+        "procedure_uses": 1
+      }
+    ]
+  },
+  "without_memory": {
+    "cases": 6,
+    "verified_successes": 2,
+    "success_rate": 0.333,
+    "llm_calls": 12,
+    "cost_eur_micros": 415854,
+    "cost_per_success_eur_micros": 207927,
+    "per_case": [
+      {
+        "case": "ventes",
+        "task_state": "succeeded",
+        "verified": false,
+        "llm_calls": 2,
+        "cost_eur_micros": 69168,
+        "procedure_uses": 0
+      },
+      {
+        "case": "sauvegarde",
+        "task_state": "succeeded",
+        "verified": false,
+        "llm_calls": 2,
+        "cost_eur_micros": 69315,
+        "procedure_uses": 0
+      },
+      {
+        "case": "modifications",
+        "task_state": "succeeded",
+        "verified": true,
+        "llm_calls": 2,
+        "cost_eur_micros": 69297,
+        "procedure_uses": 0
+      },
+      {
+        "case": "fournisseurs",
+        "task_state": "succeeded",
+        "verified": false,
+        "llm_calls": 2,
+        "cost_eur_micros": 69372,
+        "procedure_uses": 0
+      },
+      {
+        "case": "budget",
+        "task_state": "succeeded",
+        "verified": false,
+        "llm_calls": 2,
+        "cost_eur_micros": 69327,
+        "procedure_uses": 0
+      },
+      {
+        "case": "installation",
+        "task_state": "succeeded",
+        "verified": true,
+        "llm_calls": 2,
+        "cost_eur_micros": 69375,
+        "procedure_uses": 0
+      }
+    ]
+  },
+  "gain": true
+}
