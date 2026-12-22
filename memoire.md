@@ -1,7 +1,8 @@
 # Mémoire de Claude sur le projet Fred
 
-Copie de la mémoire persistante de Claude Code pour ce projet (dernière modification : 2026-12-21 21:39). Elle est
-regénérée par `enregistrer.py` à chaque enregistrement sur le premier ordinateur.
+Copie de la mémoire persistante de Claude Code pour ce projet (dernière modification : 2026-12-22 14:01). Elle est
+regénérée par `enregistrer.py` à chaque enregistrement sur le premier ordinateur. Version présente : écrite
+depuis le second ordinateur, avec le souvenir `fred-second-pc.md` en plus.
 
 Sur un autre ordinateur, demandez à Claude de lire ce fichier et de recréer un fichier de mémoire par section :
 le nom de chaque fichier est indiqué juste avant sa section. Les souvenirs sont rédigés en anglais, le format
@@ -12,7 +13,7 @@ ne sont pas copiés.
 
 ---
 name: fred-agent-project
-description: "Fred = user's autonomous LLM-agent project (French docs), co-designed with ChatGPT; spec V2.5.1; Phases 1–4 + owner web UI coded by me in Desktop\fred, supervisor fred-admin in Desktop\fred-supervisor (Dec 2026)"
+description: "Fred = user's autonomous LLM-agent project (French docs), co-designed with ChatGPT; spec V2.5.1; phases 1–5 in service, phases 6 (causes) and 7 (skills) coded, tested and pushed on branch phase-5-delegation, not merged nor migrated (Dec 2026)"
 metadata:
   node_type: memory
   type: project
@@ -110,6 +111,19 @@ Supervisor in Desktop\fred-supervisor (package fred_supervisor, never imports fr
 - Tests after Phase 4: Fred 162, supervisor 72. If PostgreSQL is down (after a reboot), pytest reports mostly "s" (skipped) with exit 0: check `fred db status` before trusting a green run. The memory eval neutralizes time-of-day budget pacing (`pacing_advance_cycles`), which otherwise deferred the last case at night.
 - Gotcha: Bash heredocs mangle backslashes (`\\n`, `\\f`); write Python edit scripts with the Write tool or use Edit.
 
+**Phase 5 coded (2026-12-21, on the second PC, request "fais la phase 5"):** delegation to sub-agents, AT-26 to AT-29, on branch `phase-5-delegation` in Desktop\fred-claude (committed and pushed 2026-12-22). In service on the second PC since 2026-12-21, with the user's OK ("Oui, mets en service"): backup fred-20261221T225652305639Z.dump (restore drill passed), migration 006 (schema 6), reference 3384ba67c9f1b6d2, release 876e97f12346 active, last_healthy still a7469745 (phase 3). Releases of phases 3 and 4 also ran one cycle on a copy of the migrated DB. Fred itself was not started. The first PC's DB is still schema 5. See [[fred-second-pc]].
+- A sub-agent is an ordinary kernel task of kind `mandate`; the DB function `mandate_create` is the arbiter; the mandate envelope is a child of the parent cycle's envelope, which stays open until the last mandate ends.
+- Each tool spec shown to the model costs budget: three more tools once cost one call out of six per cycle, hence specs filtered by task kind.
+- Reviewed twice the same day (user asked "tu peux passer a la phase 6 ou il manque quelque chose?"): 27 then 23 defects (9 caused by my own fixes, 12 older than phase 5), all fixed with one test each (tests/test_delegation_guards.py, tests/test_containment.py; each fix reverted once to check that a test fails). Deliberately left open and documented: tasks, goals and cycle summaries written after a web read are not marked external. Counts: Fred 269 tests, supervisor 77.
+- Rehearsal gotchas: `pg_dump` does not carry the DB setting `search_path = public, supervisor` (set it on the copy, or 006 fails on spend_ledger); without a supervisor.toml, fred-admin targets the real DB `fred`, so call `settings.write_default` in the isolated home and check the target before any fred-admin command.
+- Phase 6 = causal reasoning (causal/, tools/causal.py, tools/measure.py, migration 007), coded 2026-12-22 on "Commence la phase 6". Two reviews (32 then 22 defects), all fixed.
+- Phase 7 = skills (skills/, tools/skills.py, sandbox/seal.py, migration 008; supervisor skills.py + container/), coded 2026-12-22 on "ensuite si tout est bon, fait la phase 7". Three reviews (33, 14, 7 defects), all fixed with one test each; most late ones came from my own fixes.
+- State of phases 6 and 7 at the end of 2026-12-22: committed locally with phase 5, at the user's request, as three commits on branch `phase-5-delegation` (85c8045, f9742b4, 660e31d), pushed to GitHub the same day with an updated memoire.md (branch not merged into main); not on the real DB (still schema 6; 007 and 008 need a new OK from the user, then `fred-admin init`, reference suite, release). Rehearsed on a copy of the real DB: fine, and the phase 5 release still runs on schema 8. Tests: Fred 572 run / 581 (9 real_sandbox not run), supervisor 157 + 1 skipped.
+- Never proven: no experiment, skill, seccomp seal or `--read-only-tmpfs=false` has run in a real container or gVisor (no Fred-Lab on this PC). By default skills need gVisor (`skill_isolation`), so none can run until the user has it installed.
+- When committing on this PC (no git identity configured: reuse the author of the last commit through GIT_AUTHOR_*/GIT_COMMITTER_* variables): exclude `runner = "disabled"` in fred/config/fred.toml, the untracked duplicate folder `fred-claude/` and `installer-fred.ps1`; never `git add -A`.
+- D8 is settled in practice: 6 then 7, at the user's request.
+- Each tool definition is paid on every call and six calls barely fit the 0.25 € cycle envelope; a test guards it (test_the_tools_do_not_eat_the_envelope_of_a_cycle). Pydantic titles are stripped from the schemas for that reason.
+
 Residual limits I told the user about:
 - trust auth plus the same Windows user means no real isolation from a hostile Fred;
 - the evaluator runs candidate code on the host;
@@ -136,6 +150,26 @@ Next: owner and ChatGPT react, then V2.6. Phase 1 is unchanged: fred_admin objec
 
 **Why:** the user relies on two advisors and decides (README §1.1: expose disagreements, pros/cons, facts vs preferences; the owner arbitrates).
 **How to apply:** answer in French; label facts vs preferences; don't push decision questionnaires before the user has both opinions (rejected once on 2026-11-19 while waiting for ChatGPT); state errors explicitly when ChatGPT finds them (errata); version every spec change in its annex C.
+
+<!-- fichier : fred-second-pc.md -->
+
+---
+name: fred-second-pc
+description: Fred is installed on the user's second PC (user minil) in Desktop\fred-claude since 2026-12-21, sandbox not set up
+metadata:
+  type: project
+---
+
+On 2026-12-21, at the user's request ("Installe Fred"), I installed Fred on a second PC following REPRENDRE.md. [[fred-agent-project]] describes the FIRST PC (code in Desktop\fred); here everything is in Desktop\fred-claude (ordinary git repo, never use enregistrer.cmd).
+
+- PostgreSQL 17.12 in %LOCALAPPDATA%\fred-postgres (port 5433, no pgAdmin), Python 3.14.5 from C:\Python314, venv in fred\.venv, DB restored from the 2026-12-21 dump, supervisor home in %LOCALAPPDATA%\fred-supervisor.
+- Sandbox absent (no Fred-Lab): `runner = "disabled"` in fred\config\fred.toml, an uncommitted local change.
+- Tests green on 2026-12-21 except those needing real containers (not run).
+
+**Why:** the sandbox was left for later. The disk had only about 8 GB free before the install.
+**How to apply:** after a reboot run `fred db start`. Do not set PYTHONUTF8=1 with `fred db` commands: they decode French PostgreSQL messages in cp1252. Fred's tests can run in parallel shards with a distinct FRED_TEST_DB each (about 1 min); since 2026-12-21 the supervisor suite can too, with a distinct FRED_SUP_TEST_DB per shard (everything in about 2 min). Create folders in %LOCALAPPDATA% through the user's terminal, not the app's shell.
+
+- C: is nearly full (5 GB free on 2026-12-22, 0.2 GB the day before while tests ran): run test databases and temp files on D: (400 GB free), a few test parts at a time.
 
 <!-- fichier : feedback-fewer-questions.md -->
 
