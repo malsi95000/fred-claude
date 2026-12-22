@@ -66,6 +66,7 @@ max_requests_per_day = 3
 max_goals_per_day = 10
 max_tasks_per_day = 30
 max_memories_per_day = 50
+max_experiments_per_day = 20      # expériences causales ; leurs exécutions comptent aussi dans [sandbox] per_day
 alert_dedup_hours = 24
 
 [delegation]                      # sous-agents (§3.6, §3.7) ; limites copiées en base par fred init, vérifiées par elle
@@ -103,6 +104,9 @@ max_file_mb = 20
 max_output_chars = 20000          # conservés en base ; 4000 renvoyés au LLM
 per_day = 200
 work_dir = "var/sandbox"          # fichiers de contrôle de chaque exécution, effacés ensuite
+
+[causal]                          # phase 6 : expériences qui départagent des causes (§8.5)
+max_total_seconds = 240           # durée d'une expérience entière, répétitions comprises ; moins s'il reste moins au cycle
 
 [web]                             # recherche et lecture d'URL ; contamine le cycle (§7.2)
 provider = "simulated"            # moteur et pages de test locaux ; "gateway" : lecture par la passerelle du superviseur

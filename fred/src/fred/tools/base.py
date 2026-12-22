@@ -21,12 +21,14 @@ class ToolEnv:
     sandbox: Any = None                      # exécuteur de la sandbox (phase 3)
     web: Any = None                          # fournisseur web (simulé tant qu'aucun n'est choisi)
     cycle_id: UUID | None = None
+    deadline: float | None = None            # fin du temps alloué au cycle (time.monotonic)
     task: dict[str, Any] | None = None
     finished: bool = False
     rest_minutes: int | None = None
     finish_summary: str | None = None
     complete_ok: bool = False
     complete_summary: str | None = None
+    postponed: bool = False                  # une action n'a pas été lancée, faute de temps
     balance_justified: bool = False
     delegation: Any = None                   # MultiAgentOrchestrator (phase 5)
     mandate: Any = None                      # mandat en cours d'exécution, pour un sous-agent
@@ -36,11 +38,11 @@ class ToolEnv:
     current_execution: dict[str, Any] | None = None   # id et clé d'idempotence de l'exécution en cours
     notes: list[str] = field(default_factory=list)
 
-    def begin(self, cycle_id: UUID, task: dict[str, Any], mandate: Any = None) -> None:
-        self.cycle_id, self.task, self.mandate = cycle_id, task, mandate
+    def begin(self, cycle_id: UUID, task: dict[str, Any], mandate: Any = None, deadline: float | None = None) -> None:
+        self.cycle_id, self.task, self.mandate, self.deadline = cycle_id, task, mandate, deadline
         self.mandate_output, self.mandate_artifacts, self.delivered = None, [], []
         self.finished, self.rest_minutes, self.finish_summary = False, None, None
-        self.complete_ok, self.complete_summary = False, None
+        self.complete_ok, self.complete_summary, self.postponed = False, None, False
         self.balance_justified = False
         self.current_execution = None
         self.notes = []

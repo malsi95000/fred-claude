@@ -71,6 +71,22 @@ class ActorContext(BaseModel):
     capabilities : frozenset[str] | None = None
     tainted : bool = False
 
+class MemoryRecord(BaseModel):                    # §4.2 ; lu en base, jamais construit par le LLM
+    id: UUID
+    kind: RecordKind
+    status: RecordStatus
+    content: str
+    provenance: Literal["fred", "external"]
+    author_task_id: UUID | None = None
+    author_root_task_id: UUID | None = None
+    author_depth: int = 0
+    source_refs: list[str] = []
+    confidence: float | None = Field(default=None, ge=0, le=1)
+    valid_from: datetime
+    valid_to: datetime | None = None
+    superseded_by: UUID | None = None
+
+
 class ModelChoice(BaseModel):
     model_key : str
     provider : str
@@ -354,3 +370,40 @@ class Delegator(Protocol):
     def delegate(self, parent: ActorContext, request: DelegateArgs) -> Mandate: ...
 
     def collect(self, mandate_id: UUID) -> MandateResult | None: ...
+
+
+# ---------------------------------------------------------------------------
+# Raisonnement causal (phase 6, §4.2 et §8.5)
+# ---------------------------------------------------------------------------
+
+class CausalVariant(BaseModel):
+    """Un seul endroit changé par rapport au témoin, et ce que chaque cause en attend."""
+    model_config = ConfigDict(extra="forbid")
+    factor: str = Field(min_length=3, max_length=200)
+    path: str = Field(min_length=1, max_length=200)
+    old: str = Field(min_length=1, max_length=4000)             # passage présent une seule fois dans le fichier
+    new: str = Field(max_length=4000)
+    predictions: dict[str, Literal["gone", "persists"]]          # H1, H2… : le symptôme disparaît ou persiste
+
+
+class ExperimentPlan(BaseModel):
+    argv: list[str]
+    cwd: str
+    done_text: str
+    symptom_text: str
+    variants: list[CausalVariant]
+    replays: int
+    timeout_seconds: int | None = None
+
+
+class CausalReasoningEngine(Protocol):
+    """Le LLM propose les causes et le plan ; la base fige les prédictions, mesure et rend le verdict."""
+
+    def generate_hypotheses(self, actor: ActorContext, problem: str, causes: list[str]) -> list[UUID]: ...
+
+    def design_discriminating_tests(self, actor: ActorContext, hypothesis_ids: list[UUID],
+                                    plan: ExperimentPlan) -> list[UUID]: ...
+
+    def evaluate_evidence(self, actor: ActorContext, experiment_id: UUID) -> list[MemoryRecord]: ...
+
+    def promote_procedure(self, actor: ActorContext, record_id: UUID) -> RecordStatus: ...

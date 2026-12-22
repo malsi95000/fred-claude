@@ -79,6 +79,18 @@ def check(conn: psycopg.Connection) -> list[dict[str, Any]]:
     n = conn.execute("SELECT count(*) AS n FROM tool_executions WHERE state = 'unknown' AND resolution IS NULL"
                      ).fetchone()["n"]
     add("aucune issue inconnue à trancher", n == 0, f"{n} exécution(s) : fred unknown", level="avertissement")
+    n = conn.execute(
+        """SELECT count(*) AS n FROM causal_problems p WHERE p.status = 'established' AND NOT EXISTS (
+             SELECT 1 FROM causal_findings f JOIN causal_experiments e ON e.id = f.experiment_id
+             WHERE f.memory_id = p.cause_id AND f.verdict = 'supported' AND e.status = 'conclusive'
+               AND e.problem_id = p.id
+               AND NOT EXISTS (SELECT 1 FROM causal_observations o JOIN causal_predictions q
+                                 ON q.experiment_id = o.experiment_id AND q.arm = o.arm AND q.memory_id = p.cause_id
+                               WHERE o.experiment_id = e.id AND o.observed <> q.predicted))""").fetchone()["n"]
+    add("aucune cause établie sans expérience", n == 0, f"{n} problème(s)")
+    n = conn.execute("""SELECT count(DISTINCT r.experiment_id) AS n FROM causal_runs r JOIN causal_predictions q
+                        ON q.experiment_id = r.experiment_id AND q.created_at >= r.started_at""").fetchone()["n"]
+    add("prédictions antérieures aux expériences", n == 0, f"{n} expérience(s)")
     n = conn.execute("SELECT count(*) AS n FROM safety_trips WHERE cleared_at IS NULL").fetchone()["n"]
     add("aucun disjoncteur ouvert", n == 0, f"{n} disjoncteur(s) : fred status", level="avertissement")
     return out

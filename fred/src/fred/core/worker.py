@@ -11,7 +11,7 @@ from uuid import UUID, uuid4
 
 import psycopg
 
-from .. import journal
+from .. import causal, journal
 from ..contracts import CycleOutcome, LLMClient
 from ..db import connect
 from ..errors import LeaseLost
@@ -70,18 +70,41 @@ class Runtime:
         self.conn.close()
 
 
+def beat(conn: psycopg.Connection, worker_id: str, state: str) -> None:
+    """Battement de cœur observé par le superviseur (§2.5, SV-05) ; sans effet si la table manque."""
+    try:
+        conn.execute(
+            """INSERT INTO worker_heartbeats (worker_id, pid, release, state, ts) VALUES (%s, %s, %s, %s, now())
+               ON CONFLICT (worker_id) DO UPDATE SET pid = EXCLUDED.pid, release = EXCLUDED.release,
+                                                     state = EXCLUDED.state, ts = now()""",
+            (worker_id, os.getpid(), os.environ.get("FRED_RELEASE"), state))
+    except psycopg.errors.UndefinedTable:
+        pass
+
+
 class Heartbeat(threading.Thread):
-    """Renouvelle le bail toutes les lease/3 secondes, appels LLM compris, sur sa propre connexion (§5.3)."""
+    """Renouvelle le bail toutes les lease/3 secondes, appels LLM compris, sur sa propre connexion (§5.3).
+
+    Bat aussi pour le superviseur pendant un cycle : un programme ou une expérience dure plus que son délai de
+    surveillance (120 s). Au-delà de la durée la plus longue d'un cycle normal, il se tait : le processus est figé."""
+    BEAT_S = 20.0
 
     def __init__(self, rt: Runtime, task_id: UUID, lease_s: float):
         super().__init__(daemon=True, name=f"heartbeat-{task_id}")
         self.rt, self.task_id, self.lease_s = rt, task_id, lease_s
         self._stop_event = threading.Event()
+        # temps d'un cycle, puis le dernier outil lancé juste avant sa fin, démarrages compris, et la vérification
+        self.longest = (float(rt.cfg.limits.get("max_cycle_seconds", 300)) + 300
+                        + max(float(rt.cfg.section("sandbox").get("max_timeout_seconds", 300)),
+                              float(rt.cfg.section("causal").get("max_total_seconds", 240))))
 
     def run(self) -> None:
         try:
+            started = time.monotonic()
             with connect(self.rt.dsn) as conn:
-                while not self._stop_event.wait(self.lease_s / 3):
+                while not self._stop_event.wait(min(self.lease_s / 3, self.BEAT_S)):
+                    if time.monotonic() - started < self.longest:
+                        beat(conn, self.rt.worker_id, "running")
                     if not tasks.heartbeat(conn, self.task_id, self.rt.worker_id, self.lease_s):
                         self.rt.lease_lost.set()
                         return
@@ -112,15 +135,7 @@ class Worker:
         return out
 
     def beat(self, state: str) -> None:
-        """Battement de cœur observé par le superviseur (§2.5, SV-05) ; sans effet si la table manque."""
-        try:
-            self.rt.conn.execute(
-                """INSERT INTO worker_heartbeats (worker_id, pid, release, state, ts) VALUES (%s, %s, %s, %s, now())
-                   ON CONFLICT (worker_id) DO UPDATE SET pid = EXCLUDED.pid, release = EXCLUDED.release,
-                                                         state = EXCLUDED.state, ts = now()""",
-                (self.rt.worker_id, os.getpid(), os.environ.get("FRED_RELEASE"), state))
-        except psycopg.errors.UndefinedTable:
-            pass
+        beat(self.rt.conn, self.rt.worker_id, state)
 
     def step(self) -> str:
         """Un tour de boucle : 'paused', 'tripped', 'idle', 'deferred' ou 'cycle'."""
@@ -133,6 +148,7 @@ class Worker:
             return "tripped"
         tasks.recover_expired_leases(conn, rt.budget)
         sandbox_tool.recover(conn, rt.cfg)       # programmes interrompus avec leur cycle
+        causal.recover(conn, rt.cfg)             # expériences interrompues de même
         tasks.ensure_open_review(conn)
         approvals.wake_decided(conn)             # décisions du propriétaire ou demandes expirées
         rt.delegation.sweep()                    # mandats échus, annulés ou orphelins (phase 5)

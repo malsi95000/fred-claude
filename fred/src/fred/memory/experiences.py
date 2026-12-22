@@ -12,7 +12,7 @@ from uuid import UUID
 
 import psycopg
 
-from .. import journal
+from .. import causal, journal
 from ..settings import fmt_eur
 
 OUTCOME_FR = {"success": "réussite", "failure": "échec", "partial": "résultat partiel", "unknown": "issue inconnue"}
@@ -27,6 +27,10 @@ def _outcome(task: dict[str, Any], executions: list[dict[str, Any]], evidence: i
     if task["state"] == "cancelled" and evidence:
         return "partial"
     return "failure"
+
+
+def _cut(text: str, limit: int) -> str:
+    return text if len(text) <= limit else text[:limit - 12] + " […tronqué]"
 
 
 def build(conn: psycopg.Connection, task_id: UUID) -> UUID | None:
@@ -57,11 +61,13 @@ def build(conn: psycopg.Connection, task_id: UUID) -> UUID | None:
         """WITH t AS (SELECT %(t)s::uuid AS id UNION SELECT task_id FROM mandates WHERE parent_task_id = %(t)s)
            SELECT EXISTS (SELECT 1 FROM cycles WHERE tainted AND task_id IN (SELECT id FROM t))
                OR EXISTS (SELECT 1 FROM web_reads WHERE status = 'ok' AND task_id IN (SELECT id FROM t))
-               OR EXISTS (SELECT 1 FROM sandbox_runs WHERE untrusted AND task_id IN (SELECT id FROM t)) AS e""",
+               OR EXISTS (SELECT 1 FROM sandbox_runs WHERE untrusted AND task_id IN (SELECT id FROM t))
+               OR EXISTS (SELECT 1 FROM causal_experiments WHERE untrusted AND task_id IN (SELECT id FROM t)) AS e""",
         {"t": task_id}).fetchone()["e"]
     acted = [x for x in executions if x["state"] != "denied"]
     expected = "; ".join(f"{x['tool']} → {x['expected_result']}" for x in acted)[:2000] or "aucune prédiction"
-    observed_parts = []
+    # la conclusion d'une recherche de cause d'abord : la coupe ne doit pas l'emporter
+    observed_parts = [causal.one_line(p) for p in causal.problems(conn, task_id, lead="established")]
     for x in executions:
         detail = x["resolution"] or (x["policy_reason"] if x["state"] in ("denied", "failed") else None)
         observed_parts.append(f"{x['tool']} : {x['state']}" + (f" ({detail[:120]})" if detail else ""))
@@ -82,7 +88,7 @@ def build(conn: psycopg.Connection, task_id: UUID) -> UUID | None:
         observed_parts.append(f"sandbox{' ' + check if check else ''} : " + " → ".join(steps))
     if task["last_error"]:
         observed_parts.append(f"erreur de la tâche : {task['last_error'][:200]}")
-    observed = "; ".join(observed_parts)[:2000] or "aucune action"
+    observed = _cut("; ".join(observed_parts), 2000) or "aucune action"
     summary = (f"{task['kind']} « {task['title']} » : {OUTCOME_FR[outcome]} en {stats['n']} cycle(s), "
                f"{fmt_eur(stats['cost'])}, {evidence} preuve(s) de progrès")
     row = conn.execute(

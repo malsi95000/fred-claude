@@ -101,7 +101,8 @@ def contaminate(conn: psycopg.Connection, actor: ActorContext) -> None:
             conn.execute("SELECT mandate_taint(%s)", (actor.mandate_id,))
 
 
-def execute(rt: Any, call: ToolCallRequest, cycle: Any, actor: ActorContext) -> ToolResult:
+def execute(rt: Any, call: ToolCallRequest, cycle: Any, actor: ActorContext, late: bool = False) -> ToolResult:
+    """`late` : le temps du cycle est écoulé, l'action est inscrite mais refusée ; le cycle suivant la verra."""
     conn, task = rt.conn, cycle.task
     tool = rt.registry.get(call.tool)
     if tool is None:                                    # registre fermé : erreur structurée, pas d'exception
@@ -142,6 +143,10 @@ def execute(rt: Any, call: ToolCallRequest, cycle: Any, actor: ActorContext) -> 
                                    "execution_id": execution}, **_ids(task, actor))
         return ToolResult(status="failed", error_code=code, data={"message": reason})
 
+    if late:
+        rt.env.postponed = True
+        return denied("temps du cycle écoulé : action non lancée, à reprendre au cycle suivant", code="cycle_time",
+                      event="tool_postponed")
     # pour un sous-agent, c'est la politique qui répond (capacités du mandat), avec un motif explicite
     if tool.kinds is not None and task["kind"] not in tool.kinds and task["kind"] != "mandate":
         return denied(f"outil réservé aux tâches de type {', '.join(tool.kinds)}", code="not_applicable",

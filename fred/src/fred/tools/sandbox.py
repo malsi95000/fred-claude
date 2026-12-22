@@ -23,10 +23,21 @@ from ..contracts import ActorContext, EffectClass, ToolArgs, ToolResult
 from ..core import guards
 from ..db import jsonb
 from ..sandbox.runner import SandboxResult
-from .base import InternalTool, fail, ok
+from . import measure
+from .base import InternalTool, ToolEnv, fail, ok
 from .files import WorkspaceError, resolve, root, untrusted, used_bytes
+from .measure import compiled
 
 RETURNED_CHARS = 4000
+
+
+def safe_argv(v: list[str]) -> list[str]:
+    for a in v:
+        if len(a) > 2000 or "\x00" in a:
+            raise ValueError("argument trop long ou contenant un caractère nul")
+    if not v[0].strip():
+        raise ValueError("commande vide")
+    return v
 
 
 class SandboxRunArgs(ToolArgs):
@@ -35,15 +46,7 @@ class SandboxRunArgs(ToolArgs):
     timeout_seconds: int | None = Field(default=None, ge=1, le=3600)
     check: str | None = Field(default=None, pattern=r"^[a-z0-9_.-]{1,60}$")
 
-    @field_validator("argv")
-    @classmethod
-    def _argv(cls, v: list[str]) -> list[str]:
-        for a in v:
-            if len(a) > 2000 or "\x00" in a:
-                raise ValueError("argument trop long ou contenant un caractère nul")
-        if not v[0].strip():
-            raise ValueError("commande vide")
-        return v
+    _argv = field_validator("argv")(safe_argv)
 
 
 def snapshot(base: Path) -> dict[str, tuple[int, str]]:
@@ -53,6 +56,12 @@ def snapshot(base: Path) -> dict[str, tuple[int, str]]:
             data = p.read_bytes()
             out[p.relative_to(base).as_posix()] = (len(data), hashlib.sha256(data).hexdigest())
     return out
+
+
+def state_hash(state: dict[str, tuple[int, str]]) -> str:
+    """Empreinte d'un état de l'espace de travail, sans les fichiers que Python compile à chaque exécution."""
+    kept = sorted((p, v) for p, v in state.items() if not compiled(p))
+    return hashlib.sha256(repr(kept).encode()).hexdigest()
 
 
 def diff(before: dict[str, tuple[int, str]], after: dict[str, tuple[int, str]]) -> list[dict]:
@@ -106,6 +115,44 @@ def recover(conn: psycopg.Connection, cfg: Any) -> int:
     return n
 
 
+def unavailable(env: ToolEnv, actor: ActorContext) -> ToolResult | None:
+    """Refus motivé (et alerte) si aucune sandbox ne répond ; None si elle est prête."""
+    conn, runner = env.conn, env.sandbox
+    if runner is None:
+        return fail("sandbox_unavailable", "aucune sandbox configurée")
+    up, why = runner.available()
+    if up:
+        return None
+    guards.alert(conn, env.cfg, f"Sandbox indisponible : {why}. Les tâches de code attendent son retour.", kind="alert")
+    journal.emit(conn, "continuity_signal", {"signal": "service_failure", "severity": "medium",
+                                             "source": "sandbox", "description": why},
+                 task_id=actor.task_id, root_task_id=actor.root_task_id, trace_id=actor.trace_id)
+    return fail("sandbox_unavailable", why)
+
+
+def used_today(conn: psycopg.Connection) -> int:
+    """Programmes lancés aujourd'hui, expériences causales comprises : un seul quota pour la sandbox."""
+    return conn.execute(
+        """SELECT (SELECT count(*) FROM sandbox_runs WHERE created_at >= date_trunc('day', now()))
+                + (SELECT count(*) FROM causal_runs WHERE started_at >= date_trunc('day', now())) AS n""").fetchone()["n"]
+
+
+def changed_since(conn: psycopg.Connection, cfg: Any, run: dict[str, Any]) -> list[str]:
+    """Fichiers modifiés depuis ce contrôle et dont son résultat dépend. Ceux que le programme a lui-même écrits sont
+    comparés à ce qu'il a laissé. Commande non reconnue : tout fichier écrit depuis par la tâche ou ses mandats compte."""
+    if run["inputs"] is None:
+        return [r["name"] for r in conn.execute(
+            """SELECT DISTINCT name FROM artifacts WHERE created_at > %(at)s AND (task_id = %(t)s OR task_id IN (
+                 SELECT task_id FROM mandates WHERE parent_task_id = %(t)s)) ORDER BY name""",
+            {"at": run["created_at"], "t": run["task_id"]}).fetchall()]
+    files = measure.load(root(cfg))[0]
+    now = measure.described(run["argv"], run["cwd"], files)
+    left = {f["path"]: f.get("sha256") for f in run["files"]}
+    return [p for p in sorted({*run["depends"], *(now["depends"] or [])})
+            if ((hashlib.sha256(files[p]).hexdigest() if p in files else None) != left[p] if p in left
+                else (measure.signature(p, files[p]) if p in files else None) != run["inputs"].get(p))]
+
+
 class SandboxRun(InternalTool):
     name = "sandbox_run"
     mandate = True
@@ -121,20 +168,12 @@ class SandboxRun(InternalTool):
         env, cfg, conn = self.env, self.env.cfg, self.env.conn
         s = cfg.section("sandbox")
         runner = env.sandbox
-        if runner is None:
-            return fail("sandbox_unavailable", "aucune sandbox configurée")
-        up, why = runner.available()
-        if not up:
-            guards.alert(conn, cfg, f"Sandbox indisponible : {why}. Les tâches de code attendent son retour.",
-                         kind="alert")
-            journal.emit(conn, "continuity_signal", {"signal": "service_failure", "severity": "medium",
-                                                     "source": "sandbox", "description": why},
-                         task_id=actor.task_id, root_task_id=actor.root_task_id, trace_id=actor.trace_id)
-            return fail("sandbox_unavailable", why)
-        used_today = conn.execute(
-            "SELECT count(*) AS n FROM sandbox_runs WHERE created_at >= date_trunc('day', now())").fetchone()["n"]
-        if used_today >= int(s.get("per_day", 200)):
-            return fail("quota", f"quota journalier de la sandbox atteint ({used_today})")
+        refused = unavailable(env, actor)
+        if refused:
+            return refused
+        used = used_today(conn)
+        if used >= int(s.get("per_day", 200)):
+            return fail("quota", f"quota journalier de la sandbox atteint ({used})")
         base = root(cfg)
         try:
             cwd_path, cwd = (base, ".") if args.cwd in ("", ".", "./") else resolve(cfg, args.cwd)
@@ -145,12 +184,13 @@ class SandboxRun(InternalTool):
         timeout = min(int(args.timeout_seconds or s.get("default_timeout_seconds", 60)),
                       int(s.get("max_timeout_seconds", 300)))
         before = snapshot(base)
-        inputs_hash = hashlib.sha256(repr(sorted(before.items())).encode()).hexdigest()
+        inputs_hash = state_hash(before)
         external = actor.tainted or _external(conn, before)          # le programme a pu le lire
-        same = conn.execute(
+        same = conn.execute(                          # un essai libre peut être refait sous le nom d'un contrôle attendu
             """SELECT status FROM sandbox_runs WHERE task_id = %s AND argv = %s AND cwd = %s AND inputs_hash = %s
-               AND status IN ('passed', 'failed') ORDER BY created_at DESC LIMIT 1""",
-            (actor.task_id, jsonb(list(args.argv)), cwd, inputs_hash)).fetchone()
+               AND status IN ('passed', 'failed') AND (%s::text IS NULL OR check_name IS NOT DISTINCT FROM %s)
+               ORDER BY created_at DESC LIMIT 1""",
+            (actor.task_id, jsonb(list(args.argv)), cwd, inputs_hash, args.check, args.check)).fetchone()
         if same:
             return fail("repetition", f"même commande sur un espace de travail inchangé : résultat déjà connu "
                                       f"({same['status']}). Modifier le code avant de relancer.")
@@ -160,13 +200,16 @@ class SandboxRun(InternalTool):
                 """SELECT status FROM sandbox_runs WHERE task_id = %s AND check_name = %s
                    ORDER BY created_at DESC LIMIT 1""", (actor.task_id, args.check)).fetchone()
         limit = int(s.get("max_output_chars", 20000))
+        seen = measure.described(list(args.argv), cwd, measure.load(base)[0])      # phase 6 : résultat vu, plus à prédire
         run_id = conn.execute(
             """INSERT INTO sandbox_runs (task_id, cycle_id, execution_id, check_name, argv, cwd, runner, image,
-                                         inputs_hash, duration_ms, status, untrusted, before_hashes)
-               VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, 0, 'running', %s, %s) RETURNING id""",
+                                         inputs_hash, duration_ms, status, untrusted, before_hashes, measure, inputs, depends,
+                                         timeout_s)
+               VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, 0, 'running', %s, %s, %s, %s, %s, %s) RETURNING id""",
             (actor.task_id, env.cycle_id, (env.current_execution or {}).get("id"), args.check,
              jsonb(list(args.argv)), cwd, runner.name, runner.image, inputs_hash, external,
-             sorted({digest for _, digest in before.values()}))).fetchone()["id"]
+             sorted({digest for _, digest in before.values()}), seen["measure"],
+             jsonb(seen["inputs"]) if seen["inputs"] is not None else None, seen["depends"], timeout)).fetchone()["id"]
         try:
             res = runner.run(list(args.argv), base, cwd, timeout)
         except Exception as exc:

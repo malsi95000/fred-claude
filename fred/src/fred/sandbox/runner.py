@@ -173,11 +173,15 @@ class PodmanWslRunner:
         stderr = _read(out / "stderr.txt", self.max_chars)
         started = (out / "stdout.txt").exists()
         shutil.rmtree(base, ignore_errors=True)
-        if duration >= timeout_s * 1000 and code not in (0, None):
+        # panne de la sandbox, quel que soit le temps passé : le programme n'a jamais démarré, ou WSL s'est arrêtée avant lui
+        # (un programme Linux rend un code de 0 à 255 ; un autre vient de wsl.exe)
+        if not started or (code is not None and not 0 <= code <= 255):
+            self._available = None                                   # à revérifier avant la prochaine commande
+            return SandboxResult(None, False, duration, stdout, stderr, error=(podman_err.strip() or (
+                "WSL ne répond plus" if timed_out else f"podman ou WSL a échoué (code {code})"))[:1000])
+        # la durée compte le démarrage de WSL et du conteneur ; un programme arrêté par podman n'a pas un code de 0 à 127
+        if duration >= timeout_s * 1000 and code is not None and code > 127:
             timed_out = True
-        if not started and not timed_out:      # le programme n'a jamais démarré : panne de la sandbox
-            return SandboxResult(code, False, duration, stdout, stderr,
-                                 error=(podman_err.strip() or f"podman a échoué (code {code})")[:1000])
         return SandboxResult(None if timed_out else code, timed_out, duration, stdout, stderr)
 
 

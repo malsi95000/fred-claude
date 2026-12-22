@@ -14,7 +14,7 @@ from uuid import UUID
 from psycopg import errors as pgerr
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-from .. import journal
+from .. import causal, journal
 from ..contracts import (ActorContext, EffectClass, GoalDomain, Money, ProjectAssessment, ProjectDecision,
                          RecordKind, TaskProfile, ToolArgs, ToolResult, ToolSpec)
 from ..core import guards
@@ -26,9 +26,10 @@ from ..memory import recall as memory_recall
 from ..memory import sources
 from ..settings import eur, fmt_eur
 from .base import InternalTool, ToolEnv, fail, normalize, ok
+from .causal import CAUSAL_TOOLS
 from .delegation import DELEGATION_TOOLS
 from .files import ListFiles, ReadFile, WriteFile
-from .sandbox import SandboxRun
+from .sandbox import SandboxRun, changed_since
 from .selfmod import SELFMOD_TOOLS
 from .web import FetchUrl, WebSearch
 
@@ -295,6 +296,8 @@ class CompleteTask(InternalTool):
         if task.get("kind") != "step":
             return fail("not_applicable", "seule une tâche d'exécution se clôt ainsi")
         self.env.complete_ok = False                 # un refus annule une demande acceptée plus tôt dans le cycle
+        if self.env.postponed:
+            return fail("cycle_time", "une action de ce cycle n'a pas été lancée, faute de temps : reprends-la d'abord")
         if self.env.delegation.awaited(actor.task_id, self.env.delivered):
             return fail("pending_mandates", "un mandat de cette tâche est actif, ou vient de finir sans que son "
                                             "résultat t'ait été remis : termine ce cycle et attends-le")
@@ -315,11 +318,15 @@ class CompleteTask(InternalTool):
                          "ref": str(actor.task_id)}]
         check = (task.get("payload") or {}).get("acceptance_check")
         if check:
-            last = conn.execute("""SELECT status FROM sandbox_runs WHERE task_id = %s AND check_name = %s
+            last = conn.execute("""SELECT status, task_id, argv, cwd, inputs, depends, files, created_at FROM sandbox_runs
+                                   WHERE task_id = %s AND check_name = %s
                                    ORDER BY created_at DESC LIMIT 1""", (actor.task_id, check)).fetchone()
             if not last or last["status"] != "passed":
                 return fail("acceptance_failed", f"le contrôle « {check} » n'a pas réussi lors de sa dernière "
                                                  "exécution en sandbox")
+            if stale := changed_since(conn, self.env.cfg, last):
+                return fail("acceptance_failed", f"le contrôle « {check} » a réussi avant la dernière modification de "
+                                                 f"{', '.join(stale[:5])[:300]} : relance-le")
         self.env.complete_ok, self.env.complete_summary = True, args.summary
         return ok({"accepted": True, "checked": bool(expected or check),
                    "note": "le noyau fera vérifier le résultat de façon indépendante avant la clôture"
@@ -346,6 +353,15 @@ class RecordMemory(InternalTool):
         if args.kind in SOURCED_KINDS and not args.source_refs:
             return fail("unsourced", f"un(e) {args.kind.value} cite au moins une source ; une intuition "
                                      "s'enregistre comme hypothèse")
+        kind, note = args.kind.value, None
+        unproven = (args.kind in SOURCED_KINDS and causal.claims_cause(args.content)
+                    and not causal.established(conn, sources.normalize(args.source_refs)))
+        if unproven and args.kind is RecordKind.PROCEDURE:      # ses applications prouvent qu'elle marche, pas pourquoi
+            return fail("unproven_cause", "une procédure dit quoi faire, pas pourquoi : retire l'affirmation de cause, ou "
+                                          "cite comme source la cause établie par une expérience (memory:…)")
+        if unproven:
+            kind, note = "hypothesis", ("affirme une cause qu'aucune expérience n'établit : enregistré comme hypothèse "
+                                        "(propose_causes puis run_experiment pour la départager)")
         with conn.transaction():
             set_actor(conn, actor.root_task_id, actor.depth)
             errors = sources.check(conn, args.source_refs)
@@ -359,16 +375,16 @@ class RecordMemory(InternalTool):
                 """INSERT INTO memory_records (kind, status, content, provenance, author_task_id, author_root_task_id,
                                                author_depth, source_refs, confidence, goal_id, importance, contradicts)
                    VALUES (%s, 'candidate', %s, %s, %s, %s, %s, %s, %s, %s, %s, %s) RETURNING id""",
-                (args.kind.value, args.content,
+                (kind, args.content,
                  "external" if actor.tainted else "fred",     # écrit après avoir lu du contenu externe (§8.3)
                  actor.task_id, actor.root_task_id, actor.depth,
                  sources.normalize(args.source_refs), args.confidence, task.get("goal_id"), args.importance,
                  list(args.contradicts))).fetchone()
-            journal.emit(conn, "memory_recorded", {"memory_id": row["id"], "kind": args.kind.value,
+            journal.emit(conn, "memory_recorded", {"memory_id": row["id"], "kind": kind,
                                                    "sources": args.source_refs,
                                                    "contradicts": [str(c) for c in args.contradicts]},
                          actor="llm", **_ids(actor))
-        return ok({"memory_id": str(row["id"]), "status": "candidate"})
+        return ok({"memory_id": str(row["id"]), "status": "candidate", **({"kind": kind, "note": note} if note else {})})
 
 
 class RecallMemory(InternalTool):
@@ -647,7 +663,8 @@ TOOL_CLASSES: tuple[type[InternalTool], ...] = (
     CreateGoal, CreateTask, WriteDocument, CompleteTask, RecordMemory, RecallMemory, ApplyProcedure,
     FinishCycle, ReviewTask,
     ReassessGoal, RecordAllocation, JustifyBalance, RequestPermission, WriteFile, ReadFile, ListFiles,
-    GrantPermission, ExportSelf, SendMessage, SandboxRun, WebSearch, FetchUrl, *DELEGATION_TOOLS, *SELFMOD_TOOLS)
+    GrantPermission, ExportSelf, SendMessage, SandboxRun, WebSearch, FetchUrl, *DELEGATION_TOOLS, *CAUSAL_TOOLS,
+    *SELFMOD_TOOLS)
 
 
 class ToolRegistry:
@@ -657,6 +674,10 @@ class ToolRegistry:
 
     def get(self, name: str) -> InternalTool | None:
         return self._tools.get(name)
+
+    def has_effect(self, name: str) -> bool:
+        tool = self._tools.get(name)
+        return tool is not None and tool.effect is not EffectClass.INTERNAL
 
     def specs(self, kind: str | None = None, capabilities: frozenset[str] | None = None) -> list[ToolSpec]:
         """Outils présentés au modèle : ceux qui s'appliquent au type de la tâche (les autres coûteraient des tokens

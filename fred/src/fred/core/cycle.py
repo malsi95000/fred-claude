@@ -17,7 +17,7 @@ import psycopg
 
 from .. import journal, learning
 from ..contracts import (ActorContext, CycleOutcome, LLMRequest, LLMResponse, Mandate, ModelChoice, Money, ProgressEvidence,
-                         ReservationKind)
+                         ReservationKind, ToolResult)
 from ..db import db_now, jsonb
 from ..economics import balance, stages
 from ..economics import snapshot as snap
@@ -284,7 +284,8 @@ def _loop(rt: Any, cycle: Cycle, actor: ActorContext, started: float) -> None:
                 cycle.stop = "limit:max_tool_calls"
                 break
             cycle.tool_calls += 1
-            result = execute(rt, call, cycle, actor)
+            late = time.monotonic() - started > max_secs and rt.registry.has_effect(call.tool)
+            result = execute(rt, call, cycle, actor, late=late)
             cycle.conversation.append({"role": "tool", "call_id": call.call_id, "tool": call.tool,
                                        "result": result.model_dump(mode="json")})
         if cycle.stop or rt.env.finished:
@@ -388,7 +389,8 @@ def _run_cycle(rt: Any, task: dict[str, Any], mandate: Mandate | None) -> CycleO
                                   task["needs_review"], cycle_ran=False)
         return CycleOutcome.BUDGET_STOP
     cycle = Cycle(id=cycle_id, envelope_id=envelope, task=task, stage_bound=stage_bound)
-    rt.env.begin(cycle_id, task, mandate)
+    started = time.monotonic()
+    rt.env.begin(cycle_id, task, mandate, started + float(cfg.limits.get("max_cycle_seconds", 300)))
     journal.emit(conn, "cycle_opened", {"cycle_id": cycle_id, "kind": task["kind"]}, **_ids(task, actor))
     try:
         if task["kind"] == "step":                      # décisions du propriétaire sur les actions de la tâche
@@ -399,7 +401,7 @@ def _run_cycle(rt: Any, task: dict[str, Any], mandate: Mandate | None) -> CycleO
             texts, rt.env.delivered = rt.delegation.deliver(task, actor)               # résultats des mandats (phase 5)
             cycle.conversation += [{"role": "user", "content": t} for t in texts]
         cycle.memory_text = _recall_text(rt, task, actor)
-        _loop(rt, cycle, actor, time.monotonic())
+        _loop(rt, cycle, actor, started)
         if cycle.answered:
             rt.delegation.mark_delivered(rt.env.delivered, actor)
         if task["kind"] == "step":
@@ -445,7 +447,8 @@ def _verify_completion(rt: Any, cycle: Cycle, actor: ActorContext) -> None:
     conn, env, task = rt.conn, rt.env, cycle.task
     if env.complete_ok and approvals.has_pending(conn, task["id"]):       # demandée après la clôture : elle l'emporte
         env.complete_ok = False
-    if not env.complete_ok or not verification.required(conn, task):
+    if not env.complete_ok or not verification.required(conn, task, env.complete_summary,
+                                                               env.finish_summary or cycle.summary):
         return
     env.complete_ok = False
     blocked = cycle.stop if cycle.stop and not cycle.stop.startswith("limit:") else None

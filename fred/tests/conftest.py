@@ -135,7 +135,8 @@ def local_python_runner() -> Any:
         t0 = time.monotonic()
         try:
             p = subprocess.run(argv, cwd=str(workspace / cwd), capture_output=True, text=True, timeout=60,
-                               env={"PATH": "", "SYSTEMROOT": __import__("os").environ.get("SYSTEMROOT", "")})
+                               env={"PATH": "", "SYSTEMROOT": __import__("os").environ.get("SYSTEMROOT", ""),
+                                    "PYTHONDONTWRITEBYTECODE": "1"})     # comme la vraie sandbox (entry.py)
         except subprocess.TimeoutExpired:
             return SandboxResult(None, True, int((time.monotonic() - t0) * 1000))
         return SandboxResult(p.returncode, False, int((time.monotonic() - t0) * 1000), p.stdout, p.stderr)

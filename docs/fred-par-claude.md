@@ -1,10 +1,10 @@
 # Fred par Claude — tout ce qui a été fait, comment et pourquoi
 
-8 décembre 2026, complété le 21 décembre (phase 5), document rédigé par Claude pour le propriétaire de Fred.
+8 décembre 2026, complété les 21 et 22 décembre (phases 5 et 6), document rédigé par Claude pour le propriétaire de Fred.
 
 ## Contexte et lecture de ce document
 
-Fred est ton projet d'agent logiciel autonome : un noyau Python + PostgreSQL qui fait respecter tes règles (budgets, permissions, approbations, pause, journal), avec un LLM branché derrière un adaptateur. J'en ai codé les phases 1 à 5 de la spécification `FRED_SPEC_TECHNIQUE_V2.5.md` (version 2.5.1), plus une interface web et un superviseur séparé, `fred-admin`.
+Fred est ton projet d'agent logiciel autonome : un noyau Python + PostgreSQL qui fait respecter tes règles (budgets, permissions, approbations, pause, journal), avec un LLM branché derrière un adaptateur. J'en ai codé les phases 1 à 6 de la spécification `FRED_SPEC_TECHNIQUE_V2.5.md` (version 2.5.1), plus une interface web et un superviseur séparé, `fred-admin`.
 
 **Comment le projet est mené.** Tu conçois Fred avec deux conseillers, ChatGPT et moi. Tu relaies les réponses de l'un à l'autre et tu tranches. C'est pour cela que je sépare toujours les faits, les hypothèses et mes préférences, et que je signale les erreurs quand l'autre conseiller en trouve.
 
@@ -22,6 +22,7 @@ Fred est ton projet d'agent logiciel autonome : un noyau Python + PostgreSQL qui
 
 | Date | Étape | En une ligne |
 | --- | --- | --- |
+| 22 déc. 2026 | Phase 6 | Raisonnement causal : causes concurrentes départagées par une expérience, verdict rendu par la base. Codée et testée, pas encore en service. |
 | 21 déc. 2026 | Phase 5 | Délégation à des sous-agents, codée sur le second PC ; en service le même jour sur ce PC : migration 006 appliquée après sauvegarde, version `876e97f12346` active. |
 | 8 déc. 2026 | Dépôt `fred-claude` | Commit local `ae7fa77` (126 fichiers) ; GitHub abandonné faute de connexion. |
 | 8 déc. 2026 | Mise en service phase 4 | Sauvegarde, répétition sur copie, migration 005, version `36b4e1cbcaa7` activée, suite de référence figée. |
@@ -472,14 +473,30 @@ J'ai fait relire la phase par des agents chargés de la casser, puis j'ai fait r
 
 Sauvegarde `fred-20261221T225652305639Z.dump`, restaurée avec succès dans une base jetable avant toute modification. Puis migration 006, tests de référence figés (`3384ba67c9f1b6d2`), version enregistrée et activée. Santé, journal et registre conformes ; objectifs, tâches, dépenses et documents inchangés. Les versions des phases 3 et 4 ont aussi exécuté un cycle sur une copie de la base migrée : on devrait pouvoir y revenir sans restaurer la base, mais l'essai était court et n'a pas utilisé la sandbox.
 
+## Phase 6 : le raisonnement causal (22 décembre)
+
+Fred peut chercher la cause d'un problème sans se contenter de la première explication. Il en propose plusieurs, puis une expérience contrôlée les départage.
+
+- **Qui fait quoi.** Le LLM propose les causes et le plan de l'expérience. La base fige les prédictions, lit le résultat dans ce que le programme affiche, et rend le verdict. Le LLM ne peut ni écrire dans ces tables, ni valider une cause.
+- **Pourquoi un témoin et des variantes.** Corriger puis constater que « ça marche » ne prouve rien : le symptôme a pu disparaître pour une autre raison. Le programme inchangé est donc relancé à côté de chaque variante, plusieurs fois, sur des copies neuves des mêmes fichiers.
+- **Pourquoi des prédictions avant.** Une explication trouvée après avoir vu le résultat colle toujours. Chaque cause doit annoncer à l'avance ce que donnera chaque variante, et prendre le risque de se tromper.
+- **Tout ou rien.** Une variante cassée, un résultat instable ou un témoin sans symptôme : l'expérience ne dit rien, et Fred ne voit que le motif. S'il voyait les autres résultats, ses prédictions suivantes ne vaudraient plus rien.
+- **Critère de sortie.** Un programme de facturation contient deux vrais défauts : une remise mal arrondie et une TVA tronquée. Selon le prix testé, un seul des deux explique le total faux. Fred désigne le bon dans les deux cas, ne corrige que lui, et le test passe.
+- **Ce qui reste une hypothèse.** Une question de marché ou d'activité ne se rejoue pas en sandbox. Elle garde le statut d'hypothèse, comme le veut la spécification.
+- **Relecture.** Une première relecture a trouvé 32 défauts (6 en double), dont des causes fausses établies en recommençant jusqu'à ce que le hasard tombe bien, et deux vraies causes écartées ensemble. Une seconde, sur les corrections, en a trouvé 22 autres, dont deux graves : une variante qui plantait pouvait être lue comme « le symptôme persiste », et un refus pouvait renvoyer le verdict d'une ancienne expérience qui ne s'appliquait plus. Tous sont corrigés, avec un test par défaut. Chaque garde-fou a aussi été retiré à tour de rôle dans une copie, pour vérifier qu'un test échoue alors.
+- **Régression.** Quand un programme marchait puis casse, la correction naturelle est de remettre l'ancien code, dont le résultat est déjà connu. C'est permis, mais signalé au vérificateur, et l'expérience doit garder au moins une variante au résultat inconnu.
+- **Coût maîtrisé.** La définition de `run_experiment` est longue. Elle n'est envoyée au modèle que si la tâche a un problème à départager.
+
 ## Les tests
 
 ### État final
 
 | Projet | Tests | Durée | Particularité |
 | --- | --- | --- | --- |
-| Fred | 269 | quelques minutes | base dédiée `fred_test`, vidée avant chaque test ; 5 tests demandent de vrais conteneurs |
+| Fred | 423 | quelques minutes | base dédiée `fred_test`, vidée avant chaque test ; 5 tests demandent de vrais conteneurs |
 | Superviseur | 77 | environ une minute | bases jetables ; ne lance jamais le vrai Fred en production |
+
+Passage du 22 décembre (second PC, phase 6) : 418 réussis sur 418 lancés, mêmes tests non lancés faute de Fred-Lab. Superviseur : 76 réussis, 1 ignoré. Les expériences n'ont donc jamais tourné dans un vrai conteneur.
 
 Passage du 21 décembre (second PC) : 264 réussis sur 264 lancés ; les 5 tests `real_sandbox` n'ont pas tourné, Fred-Lab étant absente de ce PC. Superviseur : 76 réussis, 1 ignoré pour la même raison.
 

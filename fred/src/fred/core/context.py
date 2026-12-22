@@ -12,6 +12,7 @@ from typing import Any
 
 import psycopg
 
+from .. import causal
 from ..contracts import ActorContext, LLMRequest, Mandate, ModelChoice, TaskProfile
 from ..db import dumps, set_actor
 from ..economics import balance, stages
@@ -86,6 +87,8 @@ class ContextBuilder:
                WHERE parent_task_id = %s ORDER BY created_at DESC LIMIT 10""", (task["id"],)).fetchall()
         if mandates:
             state["mandates"] = [{**m, "status": m["status"] or "active"} for m in mandates]
+        if task["kind"] == "step" and (searched := causal.for_context(conn, task["id"])):
+            state["causal"] = searched
         if task["kind"] == "review":
             state["needs_review_tasks"] = conn.execute(
                 """SELECT id, title, stagnant_cycles, cycles_since_review FROM tasks
@@ -189,9 +192,12 @@ class ContextBuilder:
             messages.append({"role": "user", "content": memory})                 # 5. mémoire rappelée
         messages += conversation                                                 # 6. résultats du cycle
         messages.append({"role": "user", "content": f"{SNAPSHOT_TAG}\n{snap.slot(self.cfg)}"})
+        tools = self.registry.specs(task["kind"])
+        if not causal.searching(conn, task["id"]):          # définition longue, payée à chaque appel : seulement si utile
+            tools = [t for t in tools if t.name != "run_experiment"]
         return LLMRequest(profile=TaskProfile(task["profile"]), prompt_version=self.prompt_version,
                           system_blocks=[self.directive, self.rules_summary(conn)],
-                          tools=self.registry.specs(task["kind"]), messages=messages,
+                          tools=tools, messages=messages,
                           max_output_tokens=int(self.cfg.limits.get("max_output_tokens", 2048)),
                           timeout_s=float(self.cfg.limits.get("llm_timeout_seconds", 120)))
 

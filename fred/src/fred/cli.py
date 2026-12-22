@@ -341,6 +341,33 @@ def cmd_mandates(cfg: Config, args: argparse.Namespace) -> None:
             print(f"    {r['spent'] / 1e6:.4f} €  {r['title'][:70]}" + (f" ({r['mandates']} mandat(s))" if r["mandates"] else ""))
 
 
+def cmd_causes(cfg: Config, args: argparse.Namespace) -> None:
+    from . import causal
+    with _admin(cfg) as conn:
+        view = _owner(owner.causal_view, conn)
+    if not view["problems"]:
+        print("Aucune cause recherchée pour l'instant.")
+    verdict = {"supported": "ÉTABLIE", "refuted": "écartée", None: "hypothèse"}
+    state = {"running": "en cours", "conclusive": "concluante", "undecided": "rien de départagé",
+             "inconclusive": "mesure inutilisable", "aborted": "abandonnée"}
+    for p in view["problems"]:
+        print(f"{str(p['id'])[:8]} {p['created_at']:%Y-%m-%d %H:%M} [{causal.STATUS_FR[p['status']]}] {p['statement'][:150]}\n"
+              f"    pour « {p['task'][:60]} »" + (", écrit après une lecture externe" if p["untrusted"] else ""))
+        for h in p["hypotheses"]:
+            print(f"    {h['label']} [{verdict[h['verdict']]}] {h['cause'][:120]}" + (f" — {h['reason']}" if h["reason"] else ""))
+        for e in p["experiments"]:
+            print(f"    expérience {str(e['id'])[:8]} [{state[e['status']]}]"
+                  + (f" {e['reason']}" if e["reason"] else "") + f" — {' '.join(e['argv'])[:80]}, {e['replays']} répétitions"
+                  + (", après une lecture externe" if e["untrusted"] else ""))
+            for a in e["arms"]:
+                said = ", ".join(f"{k} : {causal.OUTCOME_FR[v]}" for k, v in sorted((a["predictions"] or {}).items()))
+                name = f"variante {a['arm']} ({a['factor'][:60]}, {a['path']})" if a["arm"] else "témoin"
+                print(f"      {name} : {causal.OUTCOME_FR[a['observed']]}" + (f" — prédit : {said}" if said else "")
+                      + (f" ; état déjà vu avant la panne ({a['seen'][:20]})" if a["seen"] else ""))
+        if (more := sum(p["tried"].values()) - len(p["experiments"])) > 0:
+            print(f"    et {more} autre(s) expérience(s) plus ancienne(s)")
+
+
 def cmd_health(cfg: Config, args: argparse.Namespace) -> None:
     from .core import health
     with _admin(cfg) as conn:
@@ -454,7 +481,7 @@ def cmd_web(cfg: Config, args: argparse.Namespace) -> None:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(prog="fred", description="Fred — agent autonome, phases 1 à 5 (LLM simulé)")
+    p = argparse.ArgumentParser(prog="fred", description="Fred — agent autonome, phases 1 à 6 (LLM simulé)")
     sub = p.add_subparsers(dest="command", required=True)
     d = sub.add_parser("db", help="serveur PostgreSQL local de développement")
     d.add_argument("action", choices=["init", "start", "stop", "status"])
@@ -524,6 +551,7 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("experiences", help="expériences enregistrées par le noyau").set_defaults(func=cmd_experiences)
     sub.add_parser("mandates", help="mandats confiés à des sous-agents, coûts par tâche racine").set_defaults(
         func=cmd_mandates)
+    sub.add_parser("causes", help="causes recherchées, expériences et verdicts (phase 6)").set_defaults(func=cmd_causes)
     ev = sub.add_parser("eval", help="mesures de la phase 4 : memory (mêmes cas avec et sans mémoire)")
     ev.add_argument("what", choices=["memory"])
     ev.add_argument("--keep", action="store_true", help="garder les deux bases jetables pour les examiner")

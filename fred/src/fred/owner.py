@@ -279,6 +279,14 @@ def delegation_view(conn: psycopg.Connection, cfg: Config) -> dict[str, Any]:
     }
 
 
+def causal_view(conn: psycopg.Connection, limit: int = 30) -> dict[str, Any]:
+    """Phase 6, lecture seule : causes recherchées, expériences (prédit, observé) et verdicts rendus par la base."""
+    if not conn.execute("SELECT to_regclass('public.causal_problems') IS NOT NULL AS ok").fetchone()["ok"]:
+        raise OwnerError("Base en schéma antérieur à la phase 6 : appliquez la migration 007 (`python -m fred init`).")
+    from . import causal
+    return {"problems": causal.problems(conn, limit=limit, full=True)}
+
+
 def experiences(conn: psycopg.Connection, limit: int = 40) -> list[dict[str, Any]]:
     return conn.execute(
         """SELECT e.id, e.outcome, e.summary, e.expected, e.observed, e.created_at, t.title AS task_title,

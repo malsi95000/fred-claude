@@ -200,7 +200,8 @@ def recall(conn: psycopg.Connection, cfg: Config, query: str, *, profile: str = 
         items[ref].conflict_with = sorted(others)
     for r in exp_rows:
         ref = f"experience:{r['id']}"
-        content = f"{r['summary']} — attendu : {r['expected']} — observé : {r['observed']}"[:700]
+        content = f"{r['summary']} — observé : {r['observed']} — attendu : {r['expected']}"
+        content = content if len(content) <= 700 else content[:688] + " […tronqué]"
         items[ref] = Recalled(ref=ref, kind="experience", status=r["outcome"],
                               provenance="external" if r["untrusted"] else "fred", content=content,
                               source_refs=[], score=_score(r, "experience", weights, max_rank, half_life))

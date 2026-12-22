@@ -91,6 +91,7 @@ const LABELS = {
   approval_request: "demande", blocker: "bloquant", alert: "alerte", result: "résultat", anchor: "ancre",
   passed: "réussi", timeout: "délai dépassé", error: "erreur", search: "recherche", fetch: "lecture",
   developing: "en préparation", submitted: "soumise", withdrawn: "retirée",
+  conclusive: "concluante", inconclusive: "non concluante", aborted: "abandonnée",
   needs_review: "à revoir", rejected: "rejetée", budget_exhausted: "budget épuisé",
 };
 const TONE = {
@@ -101,7 +102,7 @@ const TONE = {
   failed: "bad", denied: "bad", unknown: "bad", failure: "bad", abandoned: "bad", refused: "bad",
   blocker: "bad", alert: "warn", "échec": "bad", refuted: "bad",
   passed: "ok", timeout: "bad", error: "bad", submitted: "info", developing: "info", needs_review: "warn",
-  rejected: "bad", withdrawn: "", budget_exhausted: "bad",
+  rejected: "bad", withdrawn: "", budget_exhausted: "bad", conclusive: "ok", undecided: "warn", inconclusive: "warn",
 };
 function badge(value, label) {
   return h("span", { class: "badge " + (TONE[value] || ""), text: label || LABELS[value] || value });
@@ -162,7 +163,7 @@ function argsTable(args) {
 
 const TABS = [
   ["dashboard", "Tableau de bord"], ["decide", "À décider"], ["goals", "Objectifs"], ["tasks", "Tâches"],
-  ["autonomy", "Autonomie"], ["learning", "Apprentissage"], ["delegation", "Délégation"],
+  ["autonomy", "Autonomie"], ["learning", "Apprentissage"], ["delegation", "Délégation"], ["causes", "Causes"],
   ["memory", "Mémoire"], ["experiences", "Expériences"], ["files", "Fichiers"], ["outbox", "Messages"],
   ["journal", "Journal"], ["permissions", "Permissions"], ["health", "Santé"],
 ];
@@ -656,6 +657,42 @@ views.delegation = async () => {
     card("Coût du jour par tâche racine, mandats compris", roots.length
       ? table(["Tâche", "Engagé ou réservé", "Mandats", "Part du budget LLM du jour"], roots) : empty("Aucune dépense aujourd'hui.")),
     card("Délégations refusées", refusals.length ? table(["Quand", "Profil", "Motif"], refusals) : empty("Aucun refus.")));
+};
+
+views.causes = async () => {
+  const d = await api("/api/causes");
+  const OUT = { gone: "disparaît", persists: "persiste", invalid: "mesure inutilisable", unstable: "instable", missing: "non exécuté" };
+  const STATUS = { open: ["waiting_owner", "pas encore départagé"], established: ["ok", "cause établie par une expérience"],
+                   replaced: ["warn", "remplacé par un problème plus récent"] };
+  const TRIAL = { running: "en cours", conclusive: "concluante", undecided: "rien de départagé",
+                  inconclusive: "mesure inutilisable", aborted: "abandonnée" };
+  const VERDICT = { supported: ["ok", "établie"], refuted: ["refuted", "écartée"] };
+  const trial = e => h("details", {},
+    h("summary", {}, `Expérience du ${dt(e.created_at)} `, badge(e.status, TRIAL[e.status]),
+      e.untrusted ? badge("waiting_owner", "après une lecture externe") : null, e.reason ? ` ${e.reason}` : ""),
+    h("div", { class: "stack", style: "margin-top:8px" },
+      kv([["Mesure", h("span", { class: "mono small", text: `${e.argv.join(" ")}  (dans ${e.cwd})` })],
+          ["Répétitions", `${e.replays} par bras`],
+          ["Symptôme présent si affiché", e.symptom_text], ["Mesure complète si affiché", e.done_text]]),
+      table(["Bras", "Seul changement", "Prédit", "Observé"], e.arms.map(a => [a.arm ? `variante ${a.arm}` : "témoin",
+        a.arm ? h("div", {}, h("div", { class: "small", text: `${a.factor} (${a.path})` }),
+          h("pre", { class: "small", text: `- ${a.old_text}\n+ ${a.new_text}` })) : "rien",
+        a.predictions ? Object.entries(a.predictions).sort().map(([k, v]) => `${k} : ${OUT[v]}`).join(", ") : "persiste",
+        (OUT[a.observed] || a.observed) + (a.seen ? " (état déjà vu avant la panne)" : "")]))));
+  const tried = p => Object.values(p.tried).reduce((n, x) => n + x, 0);
+  const problem = p => h("section", { class: "card" },
+    h("div", { class: "row" }, badge(...STATUS[p.status]), p.untrusted ? badge("waiting_owner", "écrit après une lecture externe") : null,
+      h("span", { class: "muted small", text: dt(p.created_at) })),
+    h("div", { class: "stack", style: "margin-top:8px" },
+      fredText("Problème constaté", p.statement), kv([["Pour la tâche", p.task]]),
+      table(["", "Cause proposée", "Verdict", "Motif"], p.hypotheses.map(x => [x.label, x.cause,
+        x.verdict ? badge(...VERDICT[x.verdict]) : badge("hypothesis"), h("span", { class: "small", text: x.reason || "" })])),
+      p.experiments.length ? p.experiments.map(trial) : h("p", { class: "muted small", text: "Aucune expérience : ces causes restent des hypothèses." }),
+      tried(p) > p.experiments.length ? h("p", { class: "muted small", text: `et ${tried(p) - p.experiments.length} autre(s) expérience(s) plus ancienne(s)` }) : null));
+  return h("div", {},
+    h("div", { class: "page-head" }, h("h1", { text: "Causes" }),
+      h("span", { class: "muted small", text: "Fred propose des causes et leurs prédictions ; la base mesure et rend le verdict. Sans expérience, une cause reste une hypothèse." })),
+    d.problems.length ? d.problems.map(problem) : card("Problèmes", empty("Aucune cause recherchée pour l'instant.")));
 };
 
 views.experiences = async () => {

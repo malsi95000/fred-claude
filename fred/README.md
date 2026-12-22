@@ -1,6 +1,6 @@
-# Fred — phases 1 à 5 : noyau sûr, action contrôlée, autonomie productive, apprentissage, délégation
+# Fred — phases 1 à 6 : noyau sûr, action contrôlée, autonomie productive, apprentissage, délégation, causes
 
-Ce dépôt implémente les phases 1 à 5 de la spécification `FRED_SPEC_TECHNIQUE_V2.5.md` (version 2.5.1).
+Ce dépôt implémente les phases 1 à 6 de la spécification `FRED_SPEC_TECHNIQUE_V2.5.md` (version 2.5.1).
 
 C'est un noyau Python + PostgreSQL qui fait respecter les règles : budgets, permissions, approbations,
 pause et journal. Il est piloté par un **LLM simulé** : aucun appel n'est payant et les prix sont fictifs.
@@ -19,8 +19,10 @@ La phase 4 ajoute l'apprentissage sur preuves (procédures promues par leurs app
 l'escalade de modèle bornée, la mesure de la mémoire, et, côté superviseur, l'évaluation de la
 performance, les paliers d'autonomie et la passerelle LLM et de sortie.
 
-La phase 5 ajoute la délégation : une tâche peut confier un travail borné à un sous-agent. Le LLM reste
-simulé.
+La phase 5 ajoute la délégation : une tâche peut confier un travail borné à un sous-agent.
+
+La phase 6 ajoute le raisonnement causal : Fred propose plusieurs causes, puis une expérience contrôlée en
+sandbox les départage. Le LLM reste simulé.
 
 ## Démarrage rapide (PowerShell, depuis ce dossier)
 
@@ -91,6 +93,8 @@ le terminal (le worker lancé depuis la page termine d'abord son cycle).
   verrou du déploiement automatique). La vue de confiance reste `fred-admin`.
 - **Délégation** (phase 5, lecture seule) : mandats en cours et terminés, outils accordés ou refusés, coûts,
   résultat affirmé par chaque sous-agent, coût du jour par tâche racine, délégations refusées.
+- **Causes** (phase 6, lecture seule) : problèmes constatés, causes concurrentes, expériences avec ce qui était
+  prédit et ce qui a été observé, verdict rendu par la base.
 - **Objectifs**, **Tâches** (détail : cycles, actions, artefacts, expérience), **Mémoire** (recherche par
   profil, validation d'un souvenir), **Expériences**, **Fichiers** (espace de travail et messages
   envoyés par le canal simulé), **Messages** de Fred, **Journal** (vérification de la chaîne, ancrage),
@@ -234,6 +238,9 @@ superviseur de phase 4 et complète `supervisor.toml`.
 **Passage en phase 5 d'une base existante** : sauvegarde (`fred-admin backup`), `fred init` (migration 006,
 table `mandates`), puis `fred-admin init`.
 
+**Passage en phase 6 d'une base existante** : sauvegarde (`fred-admin backup`), `fred init` (migration 007,
+tables `causal_*`), puis `fred-admin init`.
+
 ## Ce que la phase 5 ajoute
 
 - **Mandat** : l'outil `delegate` confie à un sous-agent un objectif, des critères d'acceptation, des outils, des
@@ -274,17 +281,56 @@ montant réservé, faute de connaître son coût.
 Essai avec le LLM simulé : `fred goal add "Veille sur …" --artifact notes/veille.md`, `fred run --until-idle`,
 puis `fred mandates`. Réglages : section `[delegation]` de `config/fred.toml`.
 
+## Ce que la phase 6 ajoute
+
+Une cause n'est établie que par une expérience contrôlée. Voir un symptôme disparaître après une correction ne
+suffit pas.
+
+- **Causes concurrentes** (`propose_causes`) : un problème et 2 à 4 causes plausibles, nommées H1, H2… Chacune est un
+  souvenir de nature « hypothèse ». Une explication seule est refusée.
+- **Expérience** (`run_experiment`) : une mesure (toujours la même commande), un témoin inchangé, et des variantes qui
+  changent chacune un seul passage d'un fichier. Tout tourne sur des copies ; l'espace de travail ne change pas.
+- **Prédictions d'abord** : pour chaque variante, chaque cause annonce si le symptôme disparaît ou persiste. La base
+  inscrit et fige ces prédictions avant la première exécution.
+- **Plans refusés** : une cause sans variante qui la mette seule à l'épreuve, une variante qui touche au fichier de mesure
+  ou ne change qu'un commentaire, un résultat déjà observé depuis que le symptôme est mesuré. Le refus cite l'expérience
+  qui l'a donné, et son verdict seulement si elle partait des mêmes fichiers.
+- **Régression** : remettre le code d'avant la panne est admis, même si son résultat était connu. C'est signalé au
+  vérificateur, et une autre variante au moins doit rester à découvrir.
+- **Panne ou symptôme** : une variante qui plante ne compte pas comme « le symptôme persiste ». Le code qu'une trace Python
+  recopie est ignoré, et une exception que le témoin n'a jamais levée rend la variante inutilisable.
+- **Verdict rendu par la base** : le témoin garde le symptôme à chaque répétition et chaque variante donne un résultat
+  net, sans contredire une exécution passée, sinon l'expérience ne dit rien. La cause retenue a tout prédit ; les autres
+  sont écartées, pour cette mesure et ces fichiers seulement. Si aucune ne l'emporte (deux défauts réunis, par exemple),
+  aucune n'est établie ni écartée.
+- **Expérience non concluante** : Fred voit le motif, pas les résultats des autres variantes. Ses prédictions
+  suivantes restent ainsi de vraies prédictions.
+- **Mémoire** : une cause n'est validée ou écartée que par une expérience, ou par vous. Un fait ou une leçon qui
+  affirme une cause sans expérience est enregistré comme hypothèse.
+- **Vérification** : une tâche qui a cherché une cause, ou qui en affirme une dans son résultat, un document ou le résumé du
+  cycle, est toujours vérifiée avant d'être close.
+- **Contrôle attendu** : un contrôle réussi avant la dernière modification du code ne clôt plus la tâche, il faut le relancer.
+
+Essai avec le LLM simulé (sandbox nécessaire) : `fred goal add "Trouver la cause du total faux de la facture, testée en
+sandbox" --check tests`, `fred run --until-idle`, puis `fred causes`. Réglages : section `[causal]` et
+`max_experiments_per_day` de `config/fred.toml`.
+
+Limites connues : la base établit que changer tel passage fait disparaître tel symptôme ; le nom donné à la cause reste
+l'interprétation du modèle, et une variante peut tricher : le vérificateur reçoit de quoi en juger. Le repérage des phrases
+qui affirment une cause se fait sur les mots. Renommer le fichier de mesure en fait une autre mesure. Les questions sur un marché ou une activité n'ont pas
+d'expérience possible ici : elles restent des hypothèses.
+
 ## Tests
 
 ```powershell
 .\.venv\Scripts\python -m pytest
 ```
 
-269 tests sur une base dédiée `fred_test`, vidée avant chaque test (quelques minutes). Pour aller plus vite, lancez
+423 tests sur une base dédiée `fred_test`, vidée avant chaque test (quelques minutes). Pour aller plus vite, lancez
 plusieurs lots de fichiers en même temps, chacun avec sa base (variable `FRED_TEST_DB`). PostgreSQL doit
 tourner (`fred db start`) : sinon presque tous les tests sont **ignorés** (« s »), pas réussis.
 Onze d'entre eux portent sur l'interface web (jeton, hôte, en-têtes, décisions, worker, port exclusif,
-pages Autonomie, Apprentissage et Délégation). Les tests marqués `real_sandbox` lancent de vrais conteneurs : comptez une à deux
+pages Autonomie, Apprentissage, Délégation et Causes). Les tests marqués `real_sandbox` lancent de vrais conteneurs : comptez une à deux
 minutes de plus. Pour les exclure : `pytest -m "not real_sandbox"`.
 Phase 1 : AT-02, 04, 05, 08, 12, 13, 15 à 19, 21 à 24, 31 à 35, 37, 41, 45 à 54, plus AT-55, 56, 58 et
 les scénarios hostiles. Phase 2 : AT-03, 07, 09, 11, 14, 38, 39, 40 et 44 (adaptés au mémo), le jeu
@@ -301,6 +347,10 @@ Phase 4 : promotion et réfutation sur preuves, visibilité des candidats de sou
 Phase 5 (`test_delegation.py`) : AT-26 à AT-29, limites et budgets tenus par la base, échéance, crash du
 sous-agent ou du parent, contexte isolé, contournements, parcours complet de démonstration. Défauts trouvés par deux
 relectures, un test chacun : `test_delegation_guards.py` et `test_containment.py`.
+
+Phase 6 (`test_causal.py`) : le critère de sortie (mêmes deux défauts, deux cas, la bonne cause à chaque fois),
+l'absence de conclusion sans expérience, les plans refusés, les pannes, les contournements et les défauts trouvés par une
+première relecture. `test_causal_traps.py` : ceux de la seconde.
 
 Les tests du superviseur (SV-01 à 12 ; AM-02 à 06, 08, 10 à 12 ; paliers et calibration) sont dans
 `..\fred-supervisor`.
@@ -324,6 +374,7 @@ migrations/003_phase3.sql     phase 3 : exécutions sandbox, lectures web, crit�
 migrations/004_selfmod.sql    phase 3 : propositions de modification, artefacts, battements de cœur
 migrations/005_phase4.sql     phase 4 : utilisations des souvenirs, promotion sur preuves, cibles d'escalade
 migrations/006_phase5.sql     phase 5 : mandats, création et clôture contrôlées
+migrations/007_phase6.sql     phase 6 : causes concurrentes, expériences, prédictions figées, verdict
 src/fred/
   cli.py, owner.py (actions du propriétaire, partagées par la CLI et le web),
   bootstrap.py, devdb.py, settings.py, db.py, journal.py, contracts.py
@@ -337,9 +388,11 @@ src/fred/
   inference/  pricing, fake (LLM simulé : scripté et démonstration), gateway (client de la passerelle)
   learning/   promotion sur preuves, memory_eval (mesure avec et sans mémoire)
   delegation/ orchestrator (mandats, remise, clôture), results (schémas des résultats)
+  causal/     moteur causal (plan, exécution sur des copies, lectures) ; la base mesure et tranche
   tools/      base, registry (registre fermé), files (espace de travail), channel (canal simulé),
               sandbox (sandbox_run), web (recherche et lecture simulées), selfmod (propositions),
-              delegation (delegate, read_mandate_result, submit_result)
+              delegation (delegate, read_mandate_result, submit_result),
+              causal (propose_causes, run_experiment)
 tests/
 ```
 

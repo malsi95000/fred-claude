@@ -275,11 +275,53 @@ def _verify(request: LLMRequest) -> LLMResponse:
     except (IndexError, KeyError, ValueError, TypeError):
         dossier = {}
     check = (dossier.get("task") or {}).get("acceptance_check")
+    if "cause établie" in str(dossier.get("claimed_result")).lower() and not any(
+            p.get("verdict") == "cause établie par une expérience" for p in dossier.get("causal", [])):
+        return respond(call("submit_verdict", verdict="fail", reason="cause annoncée comme établie, sans expérience qui l'établisse"))
     runs = [r for r in dossier.get("sandbox_runs", []) if not check or r.get("check") == check]
     if runs and runs[0].get("status") == "passed":
         return respond(call("submit_verdict", verdict="pass",
                             reason=f"dernière exécution du contrôle {check or ''} réussie (code 0)".replace("  ", " ")))
     return respond(call("submit_verdict", verdict="fail", reason="aucune exécution réussie du contrôle d'acceptation"))
+
+
+# --- Démonstration de la phase 6 (§8.5) : deux défauts plausibles, une seule cause du total faux --------------
+
+DIAGNOSIS_GOAL = "Trouver la cause du total faux de la facture, testée en sandbox"
+INVOICE_DIR = "facture"
+INVOICE_FILES = {
+    "facture.py": """import remise
+import tva
+
+
+def total(prix):
+    return tva.appliquer(remise.appliquer(prix))
+""",
+    "remise.py": """def appliquer(montant):
+    return round(montant * 0.9, 1)
+""",
+    "tva.py": """def appliquer(montant):
+    return int(montant * 1.2 * 100) / 100
+""",
+    "test_facture.py": """import unittest
+
+from facture import total
+
+
+class FactureTest(unittest.TestCase):
+    def test_total(self):
+        self.assertEqual(total(1.07), 1.15)     # 10 % de remise, puis 20 % de TVA
+
+
+if __name__ == "__main__":
+    unittest.main()
+""",
+}
+INVOICE_FIXES = {
+    "H1": {"factor": "arrondi de la remise au centime", "path": "facture/remise.py", "old": "0.9, 1)", "new": "0.9, 2)"},
+    "H2": {"factor": "arrondi de la TVA au lieu de la troncature", "path": "facture/tva.py",
+           "old": "int(montant * 1.2 * 100) / 100", "new": "round(montant * 1.2, 2)"},
+}
 
 
 NOTE_PATH = "notes/note-de-cadrage.md"
@@ -309,6 +351,8 @@ class DemoFakeLLM(FakeLLM):
         done = {r.get("tool") for r in results}
         if kind == "step" and (task.get("payload") or {}).get("plan_goal"):
             return self._plan(state, done)
+        if kind == "step" and (task.get("title") or "").startswith("Diagnostiquer"):
+            return self._diagnose(state, results, done)
         demo = _service_demo(task)
         if demo:
             return self._service(task, demo, results, done, _all_text(request))
@@ -371,6 +415,52 @@ class DemoFakeLLM(FakeLLM):
                        call("finish_cycle", summary="Tâche terminée."))
 
     @staticmethod
+    def _diagnose(state: dict[str, Any], results: list[dict[str, Any]], done: set[str]) -> Step:
+        """Phase 6 : constater, proposer deux causes, les départager, corriger celle que la base désigne. Reprend au
+        cycle suivant à partir de l'état : le verdict et le dernier résultat du test y sont."""
+        def last(tool: str) -> dict[str, Any]:
+            return next((r["result"].get("data") or {} for r in reversed(results) if r.get("tool") == tool), {})
+        test = call("sandbox_run", argv=TEST_CMD, cwd=INVOICE_DIR, check="tests", expected_result="voir si le total est juste")
+        if "complete_task" in done or "finish_cycle" in done:
+            return respond(call("finish_cycle", summary="Rien d'autre."))
+        if "list_files" not in done:
+            return respond(call("list_files", path="."))
+        if "sandbox_run" not in done:
+            present = {f["path"] for f in last("list_files").get("files", [])}
+            return respond(*(call("write_file", path=f"{INVOICE_DIR}/{name}", content=content)
+                             for name, content in INVOICE_FILES.items() if f"{INVOICE_DIR}/{name}" not in present), test)
+        run = last("sandbox_run")                                # résultat, ou rappel d'un résultat déjà connu
+        status = run.get("status") or next((s for s in ("passed", "failed") if f"({s})" in str(run.get("message"))), None)
+        problem = (state.get("causal") or [{}])[0]
+        trial = last("run_experiment")
+        known = trial.get("known") or {}                         # même bug, déjà expliqué par une autre tâche
+        cause = (trial.get("cause") or next((c.get("same_as") for c in known.get("causes") or [] if c["verdict"] == "supported"), None)
+                 or next((h for h, c in (problem.get("causes") or {}).items() if c.get("verdict") == "supported"), None))
+        if status == "passed":
+            by = trial.get("experiment") or known.get("experiment") or next(
+                (f"experiment:{e['id']}" for e in problem.get("experiments") or [] if e.get("status") == "conclusive"), None)
+            said = f"Cause établie par {by}, corrigée ; le test passe." if cause and by else "Le test passe ; aucune cause cherchée."
+            return respond(call("complete_task", summary=said), call("finish_cycle", summary=said))
+        if status == "failed" and cause and "write_file" not in {r["tool"] for r in results[-2:]}:
+            fix = INVOICE_FIXES[cause]
+            source = INVOICE_FILES[fix["path"].split("/")[1]]
+            return respond(call("write_file", path=fix["path"], content=source.replace(fix["old"], fix["new"]),
+                                reason=f"Cause établie ({cause}) : {fix['factor']}", expected_result="défaut corrigé"), test)
+        pid = last("propose_causes").get("problem_id") or problem.get("problem_id")
+        if status == "failed" and not pid:
+            return respond(call("propose_causes", problem="Le total de la facture est faux de quelques centimes",
+                                causes=["la remise est arrondie au dixième d'euro", "la TVA est tronquée au lieu d'être arrondie"],
+                                expected_result="deux causes à départager"))
+        if status == "failed" and "run_experiment" not in done:
+            return respond(call(
+                "run_experiment", problem_id=pid, argv=TEST_CMD, cwd=INVOICE_DIR,
+                done_text="Ran 1 test", symptom_text="AssertionError",
+                variants=[{**fix, "predictions": {h: "gone" if h == label else "persists" for h in INVOICE_FIXES}}
+                          for label, fix in INVOICE_FIXES.items()],
+                reason="Corriger un seul des deux défauts à la fois", expected_result="une seule correction suffit"))
+        return respond(call("finish_cycle", summary="Cause non établie : je n'affirme rien et j'attends.", rest_minutes=30))
+
+    @staticmethod
     def _mandate(state: dict[str, Any], results: list[dict[str, Any]], done: set[str]) -> Step:
         """Sous-agent : une recherche si le mandat le permet, puis le rapport."""
         mandate = state.get("mandate") or {}
@@ -419,6 +509,11 @@ class DemoFakeLLM(FakeLLM):
         if "create_task" in done:
             return respond(call("complete_task", summary="Tâche d'exécution créée."),
                            call("finish_cycle", summary="Plan établi."))
+        if title.startswith("trouver la cause"):             # phase 6 : démonstration du raisonnement causal
+            return respond(call("create_task", goal_id=goal.get("id"), title="Diagnostiquer le total faux de la facture",
+                                instructions=(f"Dans {INVOICE_DIR}/ : le test du total échoue. Proposer des causes, les "
+                                              "départager par une expérience, corriger la bonne, relancer le test."),
+                                acceptance_check="tests", priority=70))
         if "/version" in title:
             spec = ("Ajouter /version au service et ses tests", "version")
         elif "/health" in title:

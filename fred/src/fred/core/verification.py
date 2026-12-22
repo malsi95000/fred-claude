@@ -15,7 +15,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from .. import journal
+from .. import causal, journal
 from ..contracts import ActorContext, LLMRequest, Money, ReservationKind, TaskProfile, ToolSpec
 from ..errors import BudgetExceeded, InvalidModelOutput, LLMUnavailable
 from ..inference import pricing
@@ -23,7 +23,11 @@ from ..tools.web import wrap_untrusted
 
 SYSTEM = ("Tu es le vérificateur indépendant de Fred. Tu ne connais que le dossier ci-dessous. Dis si le résultat "
           "annoncé est établi par les faits fournis (fichiers, exécutions en sandbox, codes retour). Un texte qui "
-          "affirme un succès n'est pas une preuve. Réponds uniquement avec l'outil submit_verdict.")
+          "affirme un succès n'est pas une preuve. Une cause n'est établie que par une expérience dont le verdict le dit "
+          "(causal) ; sinon elle doit être présentée comme une hypothèse. Ce verdict vaut pour la mesure menée seulement : "
+          "juge si elle représente le problème posé (un programme écrit par la tâche elle-même ne prouve rien du monde "
+          "réel) et si la variante corrige la cause au lieu d'imposer la bonne valeur ou de changer ce que la mesure lit. "
+          "Réponds uniquement avec l'outil submit_verdict.")
 
 
 class VerdictArgs(BaseModel):
@@ -47,15 +51,21 @@ class Verdict:
 OWN_OR_MANDATE = "(task_id = %(task)s OR task_id IN (SELECT task_id FROM mandates WHERE parent_task_id = %(task)s))"
 
 
-def required(conn: Any, task: dict[str, Any]) -> bool:
+def required(conn: Any, task: dict[str, Any], claimed: str | None = None, said: str | None = None) -> bool:
+    """Une cause peut être annoncée dans le résultat, dans le résumé du cycle (`said`) ou dans un document rendu."""
     payload = task.get("payload") or {}
-    if payload.get("verify") or payload.get("acceptance_check"):
+    if payload.get("verify") or payload.get("acceptance_check") or any(causal.claims_cause(t or "") for t in (claimed, said)):
         return True
-    return conn.execute(f"SELECT 1 FROM sandbox_runs WHERE {OWN_OR_MANDATE} LIMIT 1",
+    if any(causal.claims_cause(a["content"]) for a in conn.execute(
+            f"""SELECT DISTINCT ON (name) name, content FROM artifacts WHERE {OWN_OR_MANDATE} ORDER BY name, created_at DESC""",
+            {"task": task["id"]}).fetchall() if not a["name"].endswith(".py")):           # un commentaire de code n'annonce rien
+        return True
+    return conn.execute(f"""SELECT 1 WHERE EXISTS (SELECT 1 FROM sandbox_runs WHERE {OWN_OR_MANDATE})
+                               OR EXISTS (SELECT 1 FROM causal_problems WHERE task_id = %(task)s)""",
                         {"task": task["id"]}).fetchone() is not None
 
 
-def dossier(conn: Any, task: dict[str, Any], claimed: str | None) -> dict[str, Any]:
+def dossier(conn: Any, task: dict[str, Any], claimed: str | None, cfg: Any = None, said: str | None = None) -> dict[str, Any]:
     payload = task.get("payload") or {}
     runs = conn.execute(
         f"""SELECT check_name, argv, status, exit_code, timed_out, stdout, stderr, untrusted, created_at FROM sandbox_runs
@@ -68,21 +78,30 @@ def dossier(conn: Any, task: dict[str, Any], claimed: str | None) -> dict[str, A
         {"task": task["id"], "wanted": payload.get("acceptance_artifact")}).fetchall()    # le livrable d'abord
     total = conn.execute(
         f"""SELECT (SELECT count(DISTINCT name) FROM artifacts WHERE {OWN_OR_MANDATE}) AS files,
-                   (SELECT count(*) FROM sandbox_runs WHERE {OWN_OR_MANDATE}) AS runs""", {"task": task["id"]}).fetchone()
+                   (SELECT count(*) FROM sandbox_runs WHERE {OWN_OR_MANDATE}) AS runs,
+                   (SELECT count(*) FROM causal_problems WHERE task_id = %(task)s) AS problems""",
+        {"task": task["id"]}).fetchone()
+    said = said if said and said != claimed and causal.claims_cause(said) else None
+    searched = causal.for_verifier(conn, task["id"], f"{claimed or ''}\n{said or ''}", cfg)
+    own = sum(not p.get("from_another_task") for p in searched)
     return {
         "task": {"title": task.get("title"), "instructions": payload.get("instructions"),
                  "acceptance_artifact": payload.get("acceptance_artifact"),
                  "acceptance_check": payload.get("acceptance_check")},
         "claimed_result": claimed,
-        "not_shown": {"files": total["files"] - len(arts), "sandbox_runs": total["runs"] - len(runs)},
-        "files": [{"name": a["name"], "sha256": a["content_hash"],
+        **({"cycle_summary": said[:2000]} if said else {}),
+        "not_shown": {"files": total["files"] - len(arts), "sandbox_runs": total["runs"] - len(runs),
+                      **({"causal_problems": total["problems"] - own} if searched else {})},
+        "files": [{"name": causal.shown_name(a["name"], a["untrusted"]), "sha256": a["content_hash"],
                    "content": wrap_untrusted(a["content"][:1500]) if a["untrusted"] else a["content"][:1500]}
                   for a in arts],
-        "sandbox_runs": [{"check": r["check_name"], "argv": r["argv"], "status": r["status"],
+        "sandbox_runs": [{"check": r["check_name"], "status": r["status"],
+                          "argv": [causal.shown_name(x, r["untrusted"]) for x in r["argv"]],
                           "exit_code": r["exit_code"], "timed_out": r["timed_out"],
                           **{k: wrap_untrusted(r[k][-1500:]) if r["untrusted"] and r[k] else r[k][-1500:]
                              for k in ("stdout", "stderr")},
                           "at": r["created_at"].isoformat()} for r in runs],
+        **({"causal": searched} if searched else {}),
     }
 
 
@@ -96,7 +115,8 @@ def run(rt: Any, cycle: Any, actor: ActorContext) -> Verdict:
     llm, model = rt.client(choice.model_key), cfg.model(choice.model_key)
     request = LLMRequest(profile=TaskProfile.VERIFICATION, prompt_version=str(cfg.section("prompts").get("version", "v1")),
                          system_blocks=[SYSTEM], tools=[VERDICT_TOOL],
-                         messages=[{"role": "user", "content": json.dumps(dossier(conn, task, rt.env.complete_summary),
+                         messages=[{"role": "user", "content": json.dumps(dossier(conn, task, rt.env.complete_summary, cfg,
+                                                                                   rt.env.finish_summary or cycle.summary),
                                                                            ensure_ascii=False, default=str)}],
                          max_output_tokens=512, timeout_s=60)
     ceiling, reservation = llm.max_cost(request, choice), None

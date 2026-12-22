@@ -12,9 +12,10 @@ from uuid import UUID
 
 import psycopg
 
-REF_RE = re.compile(r"^(event|experience|memory|artifact|execution|goal|task):([0-9a-fA-F-]{36})$")
+REF_RE = re.compile(r"^(event|experience|memory|artifact|execution|goal|task|experiment):([0-9a-fA-F-]{36})$")
 TABLES = {"event": "events", "experience": "experiences", "memory": "memory_records", "artifact": "artifacts",
-          "execution": "tool_executions", "goal": "goals", "task": "tasks"}
+          "execution": "tool_executions", "goal": "goals", "task": "tasks",
+          "experiment": "causal_experiments"}
 
 
 def parse(ref: str) -> tuple[str, UUID] | None:

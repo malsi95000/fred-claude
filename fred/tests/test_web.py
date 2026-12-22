@@ -146,7 +146,7 @@ def test_worker_runs_until_idle_from_web_and_every_view_answers(web, admin):
     for path in ("/api/overview", "/api/approvals", "/api/unknown", "/api/permissions", "/api/goals", "/api/tasks",
                  f"/api/tasks/{task}", "/api/memory", "/api/memory?q=note&profile=reflection", "/api/experiences",
                  "/api/outbox?all=1", "/api/journal?tail=20", "/api/health", "/api/files",
-                 "/api/files/content?path=notes/note-de-cadrage.md", "/api/learning", "/api/delegation"):
+                 "/api/files/content?path=notes/note-de-cadrage.md", "/api/learning", "/api/delegation", "/api/causes"):
         status, _, data = web.get(path)
         assert status == 200, (path, data)
     assert web.get("/api/overview")[2]["counters"]["approvals"] == 1
