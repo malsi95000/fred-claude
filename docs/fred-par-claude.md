@@ -22,6 +22,7 @@ Fred est ton projet d'agent logiciel autonome : un noyau Python + PostgreSQL qui
 
 | Date | Étape | En une ligne |
 | --- | --- | --- |
+| 22 déc. 2026 | Phase 7 | Compétences : calculs écrits par Fred, jugés par la base puis par le superviseur, exécutés sous isolement prouvé. Codée et testée, pas encore en service ; gVisor reste à installer. |
 | 22 déc. 2026 | Phase 6 | Raisonnement causal : causes concurrentes départagées par une expérience, verdict rendu par la base. Codée et testée, pas encore en service. |
 | 21 déc. 2026 | Phase 5 | Délégation à des sous-agents, codée sur le second PC ; en service le même jour sur ce PC : migration 006 appliquée après sauvegarde, version `876e97f12346` active. |
 | 8 déc. 2026 | Dépôt `fred-claude` | Commit local `ae7fa77` (126 fichiers) ; GitHub abandonné faute de connexion. |
@@ -487,14 +488,31 @@ Fred peut chercher la cause d'un problème sans se contenter de la première exp
 - **Régression.** Quand un programme marchait puis casse, la correction naturelle est de remettre l'ancien code, dont le résultat est déjà connu. C'est permis, mais signalé au vérificateur, et l'expérience doit garder au moins une variante au résultat inconnu.
 - **Coût maîtrisé.** La définition de `run_experiment` est longue. Elle n'est envoyée au modèle que si la tâche a un problème à départager.
 
+## Phase 7 : les compétences (22 décembre)
+
+Fred peut écrire un petit programme réutilisable, par exemple « écrire une durée lisiblement ». C'est du code produit par un modèle : toute la phase consiste à ne jamais lui faire confiance.
+
+- **Un calcul pur, rien d'autre.** Une entrée, une sortie ; ni réseau, ni fichier, ni heure, ni secret. La spécification n'autorise que ce type de compétence à être mise en service.
+- **Pourquoi le cahier des charges d'abord.** Un modèle qui écrit ses tests après son code écrit des tests que son code passe. Les cas et leurs résultats sont donc figés dans la base avant la première ligne, et le code ne les voit pas.
+- **Pourquoi des entrées au hasard, chacune seule dans son conteneur.** Un code peut reconnaître les cas, ou reconnaître qu'il est à l'essai. La relecture l'a montré : au début, toutes les entrées d'un essai étaient données ensemble, et un code pouvait être juste à l'essai et faux ensuite. Chaque entrée a maintenant son conteneur, comme à l'usage, et tourne deux fois pour repérer un résultat instable.
+- **Trois avis distincts.** La base juge les essais de Fred. Le superviseur recommence tout avec ses propres programmes. La mise en service revient au propriétaire, ou au superviseur seul après dix décisions de ta part.
+- **L'isolement se prouve.** Avant toute exécution, un programme essaie douze façons de sortir de la sandbox. Une seule réussit, et plus aucune compétence ne tourne. Un compte rendu manquant compte comme une évasion.
+- **Aucun processus en plus.** gVisor accepte la limite du nombre de processus sans l'appliquer. Un filtre posé avant le code interdit donc d'en créer, ce qui rend aussi la limite de mémoire réelle.
+- **Un verdict ne s'annule pas.** Fred pouvait garder un verrou dans la base et faire échouer, avec la suspension, le verdict qui la motivait. Les deux sont maintenant séparés, et le registre du superviseur n'emploie plus de verrou que Fred puisse prendre.
+- **gVisor exigé par défaut.** C'est la demande de la spécification (« isolation renforcée »). Il n'est pas installé : l'installer touche ton système, donc j'attends ton accord. D'ici là, Fred peut proposer une compétence, mais ni l'essayer ni l'utiliser.
+- **Critère de sortie.** « Compétence générée, testée, activée puis retirée ; tentative d'évasion bloquée » : les deux ont un test, avec une sandbox remplacée par le Python de l'ordinateur et un compte rendu d'évasion simulé. Le même programme, lancé directement sur l'ordinateur, répond bien « non isolé ».
+- **Relecture.** Trois relectures. La première a trouvé 33 défauts, dont le plus grave : un code pouvait reconnaître qu'il était à l'essai. La deuxième, sur les corrections, en a trouvé 14 autres : par exemple, Fred pouvait faire annuler un rejet en gardant un verrou, et un PC mis en veille pouvait condamner un code juste. La troisième en a trouvé 7, tous mineurs ou moyens : par exemple, un programme qui effaçait sa première ligne puis attendait échappait à la suspension. Tous sont corrigés, avec un test pour chacun, et 176 pannes introduites exprès dans le code sont toutes repérées par les tests. J'ai aussi retiré des définitions d'outils des titres inutiles, payés à chaque appel : 14 % de tokens en moins par appel.
+
 ## Les tests
 
 ### État final
 
 | Projet | Tests | Durée | Particularité |
 | --- | --- | --- | --- |
-| Fred | 423 | quelques minutes | base dédiée `fred_test`, vidée avant chaque test ; 5 tests demandent de vrais conteneurs |
-| Superviseur | 77 | environ une minute | bases jetables ; ne lance jamais le vrai Fred en production |
+| Fred | 581 | quelques minutes | base dédiée `fred_test`, vidée avant chaque test ; 9 tests demandent de vrais conteneurs |
+| Superviseur | 158 | environ une minute | bases jetables ; ne lance jamais le vrai Fred en production |
+
+Passage du 22 décembre (second PC, phase 7) : 572 réussis sur 572 lancés ; superviseur : 157 réussis, 1 ignoré. Aucune compétence n'a encore tourné dans un vrai conteneur, ni dans gVisor.
 
 Passage du 22 décembre (second PC, phase 6) : 418 réussis sur 418 lancés, mêmes tests non lancés faute de Fred-Lab. Superviseur : 76 réussis, 1 ignoré. Les expériences n'ont donc jamais tourné dans un vrai conteneur.
 
@@ -679,11 +697,12 @@ Certaines erreurs de la V2.3.1, relevées dans mes réponses à ChatGPT, ont ét
 | D19 : calibration | 10 premiers déploiements décidés par toi | `calibration_changes = 10` |
 | Phase 4 : isolement | ne pas le faire maintenant | déploiement automatique verrouillé |
 | LLM | toujours simulé | aucun appel payant |
+| D8 : ordre des phases | la 6, puis la 7 | migrations 007 et 008 |
 
 ### Décisions encore ouvertes
 
 - **D6, fournisseurs LLM** : la plus bloquante. Sans elle, pas de vrai modèle, et toutes les mesures (mémoire, paliers, coûts) restent des vérifications d'outils.
-- **D9, canal de messages** ; **D5, hébergement** ; **D10, aspects légaux** ; **D8, ordre des phases 6 et 7**.
+- **D9, canal de messages** ; **D5, hébergement** ; **D10, aspects légaux**.
 - **D11, test de 72 h** : à lancer par toi.
 - **D13, limite de réinvestissement** (période et maximum mensuel) ; **D14, premier canal de revenus**.
 - **D16, valeurs d'exemple** du planificateur et des finances (0,25 € par cycle, 0,66 € par jour…) : à valider avec D6, avant un vrai LLM.
@@ -711,7 +730,8 @@ Je préfère le dire clairement plutôt que de laisser croire à une sécurité 
 2. **Trancher D6 avec ChatGPT** (fournisseurs LLM), puis D16 (valeurs de budget réelles). C'est le passage du « système qui marche » au « Fred qui fait quelque chose ».
 3. **Durcir l'isolement** avant tout déploiement automatique : authentification scram, compte Windows dédié pour Fred, évaluateur en conteneur. Cela demande des réglages système que je ferai seulement avec ton accord explicite.
 4. **Faire les 10 déploiements de calibration** à la main, au fil des propositions de Fred, pour vérifier que l'évaluateur juge correctement.
-5. **Phases 6 et suivantes** de la spécification, après D8.
+5. **Installer la sandbox et gVisor** sur ce PC : sans eux, ni les expériences de la phase 6 ni les compétences de la phase 7 ne tournent.
+6. **Phases 8 et suivantes** de la spécification.
 
 ### Où trouver quoi
 

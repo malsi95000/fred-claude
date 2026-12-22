@@ -287,6 +287,27 @@ def causal_view(conn: psycopg.Connection, limit: int = 30) -> dict[str, Any]:
     return {"problems": causal.problems(conn, limit=limit, full=True)}
 
 
+def skills_view(conn: psycopg.Connection) -> dict[str, Any]:
+    """Phase 7 : compétences écrites par Fred, leurs essais, l'avis du superviseur, leur usage, et la dernière preuve d'isolement."""
+    if not conn.execute("SELECT to_regclass('public.skill_versions') IS NOT NULL AS ok").fetchone()["ok"]:
+        raise OwnerError("Base en schéma antérieur à la phase 7 : appliquez la migration 008 (`python -m fred init`).")
+    from . import skills
+    return skills.overview(conn)
+
+
+def end_skill(conn: psycopg.Connection, name: str, how: str, reason: str | None) -> None:
+    """Suspend ou retire une compétence en service. La mise en service se décide dans `fred-admin skill activate`."""
+    name, reason = _text(name, "Nom de la compétence"), _text(reason, "Raison")
+    if how not in ("suspended", "retired"):
+        raise OwnerError("Décision attendue : suspended ou retired.")
+    with conn.transaction():
+        try:
+            conn.execute("SELECT skill_end(%s, %s, %s)", (name, how, reason))
+        except psycopg.errors.RaiseException as exc:
+            raise OwnerError(exc.diag.message_primary or str(exc)) from exc
+        journal.emit(conn, "owner_skill_ended", {"name": name, "how": how, "reason": reason}, actor="owner")
+
+
 def experiences(conn: psycopg.Connection, limit: int = 40) -> list[dict[str, Any]]:
     return conn.execute(
         """SELECT e.id, e.outcome, e.summary, e.expected, e.observed, e.created_at, t.title AS task_title,

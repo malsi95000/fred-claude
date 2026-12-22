@@ -46,6 +46,8 @@ class Settings:
     workspace: Path | None = None                   # espace de travail de Fred (défaut : <fred>/var/workspace)
     check_distro: str = "Fred-Lab"
     check_image: str = CHECK_IMAGE
+    check_runtime: str = "/usr/local/bin/runsc"     # gVisor, pour évaluer les compétences (phase 7) ; "" : conteneur ordinaire
+    check_runtime_flags: tuple[str, ...] = ("ignore-cgroups",)
     tiers: tuple[dict, ...] = DEFAULT_TIERS
     autonomy_window_days: int = 90
     min_stage_ratio: float = 0.25                   # tranche ≥ 25 % du plafond actuel pour compter vers le suivant
@@ -114,6 +116,8 @@ def load(home: Path | None = None) -> Settings:
                     max_restarts=int(w.get("max_restarts", s.max_restarts)),
                     workspace=Path(f["workspace"]) if f.get("workspace") else None,
                     check_distro=ck.get("distro", s.check_distro), check_image=ck.get("image", s.check_image),
+                    check_runtime=ck.get("runtime", s.check_runtime),
+                    check_runtime_flags=tuple(ck.get("runtime_flags", s.check_runtime_flags)),
                     tiers=tuple(au.get("tiers", s.tiers)),
                     autonomy_window_days=int(au.get("window_days", s.autonomy_window_days)),
                     min_stage_ratio=float(au.get("min_stage_ratio", s.min_stage_ratio)),
@@ -134,7 +138,9 @@ DEFAULT_SECTIONS = (
               f"min_observations = {t['min_observations']}\nmin_lower_bound = {t['min_lower_bound']}\n\n"
               for t in DEFAULT_TIERS)
     + "# Contrôles relancés par le superviseur (même image épinglée que la sandbox de Fred)\n"
-    f"[checks]\ndistro = 'Fred-Lab'\nimage = '{CHECK_IMAGE}'\n\n"
+    f"[checks]\ndistro = 'Fred-Lab'\nimage = '{CHECK_IMAGE}'\n"
+    "# gVisor, exigé pour évaluer les compétences de Fred (phase 7)\n"
+    "runtime = '/usr/local/bin/runsc'\nruntime_flags = ['ignore-cgroups']\n\n"
     "# Passerelle LLM et de sortie (fred-admin gateway)\n[gateway]\nhost = '127.0.0.1'\nport = 8790\n"
     "max_output_tokens = 4096\n\n"
     "# Calibration (D19) : changements revus par vous avant tout déploiement automatique\n"

@@ -102,11 +102,25 @@ cpu_seconds = 60
 max_processes = 256
 max_file_mb = 20
 max_output_chars = 20000          # conservés en base ; 4000 renvoyés au LLM
-per_day = 200
+per_day = 200                     # lancements ; une série d'essais d'une compétence en vaut un
 work_dir = "var/sandbox"          # fichiers de contrôle de chaque exécution, effacés ensuite
 
 [causal]                          # phase 6 : expériences qui départagent des causes (§8.5)
 max_total_seconds = 240           # durée d'une expérience entière, répétitions comprises ; moins s'il reste moins au cycle
+
+[skills]                          # phase 7 : compétences (§6.11) ; les limites sont copiées en base par fred init
+isolation = "gvisor"              # niveau exigé, prouvé par des tentatives d'évasion : "gvisor" ou "container"
+runtime = "/usr/local/bin/runsc"  # gVisor dans la distribution de la sandbox ; "" : conteneur podman ordinaire
+runtime_flags = ["ignore-cgroups"]   # options de runsc sans leurs tirets (podman sans droits root ne délègue pas les cgroups)
+isolation_check_hours = 24        # une preuve d'isolement plus ancienne est refaite avant la prochaine exécution
+timeout_seconds = 30              # par entrée
+max_total_seconds = 240           # pour toute une série d'essais ; au-delà elle est interrompue, sans rien dire du code
+parallel = 3                      # conteneurs lancés en même temps pendant les essais (un par entrée)
+max_output_chars = 200000
+random_inputs = 12                # entrées tirées au hasard dans le schéma, en plus des cas d'essai
+max_builds = 5                    # essais en échec avant l'abandon d'une version
+max_failures = 3                  # échecs sur les 5 dernières utilisations avant suspension
+max_per_day = 5                   # versions ouvertes par jour
 
 [web]                             # recherche et lecture d'URL ; contamine le cycle (§7.2)
 provider = "simulated"            # moteur et pages de test locaux ; "gateway" : lecture par la passerelle du superviseur

@@ -115,9 +115,9 @@ def recover(conn: psycopg.Connection, cfg: Any) -> int:
     return n
 
 
-def unavailable(env: ToolEnv, actor: ActorContext) -> ToolResult | None:
+def unavailable(env: ToolEnv, actor: ActorContext, runner: Any = None) -> ToolResult | None:
     """Refus motivé (et alerte) si aucune sandbox ne répond ; None si elle est prête."""
-    conn, runner = env.conn, env.sandbox
+    conn, runner = env.conn, runner or env.sandbox
     if runner is None:
         return fail("sandbox_unavailable", "aucune sandbox configurée")
     up, why = runner.available()
@@ -131,10 +131,12 @@ def unavailable(env: ToolEnv, actor: ActorContext) -> ToolResult | None:
 
 
 def used_today(conn: psycopg.Connection) -> int:
-    """Programmes lancés aujourd'hui, expériences causales comprises : un seul quota pour la sandbox."""
+    """Lancements d'aujourd'hui, expériences causales et compétences comprises : un seul quota pour la sandbox. Une série
+    d'essais d'une compétence en vaut un ; ses conteneurs sont bornés par `[skills]` (versions, essais, cas, durée)."""
     return conn.execute(
         """SELECT (SELECT count(*) FROM sandbox_runs WHERE created_at >= date_trunc('day', now()))
-                + (SELECT count(*) FROM causal_runs WHERE started_at >= date_trunc('day', now())) AS n""").fetchone()["n"]
+                + (SELECT count(*) FROM causal_runs WHERE started_at >= date_trunc('day', now()))
+                + (SELECT count(*) FROM skill_runs WHERE started_at >= date_trunc('day', now())) AS n""").fetchone()["n"]
 
 
 def changed_since(conn: psycopg.Connection, cfg: Any, run: dict[str, Any]) -> list[str]:

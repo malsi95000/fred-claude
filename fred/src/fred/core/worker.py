@@ -11,7 +11,7 @@ from uuid import UUID, uuid4
 
 import psycopg
 
-from .. import causal, journal
+from .. import causal, journal, skills
 from ..contracts import CycleOutcome, LLMClient
 from ..db import connect
 from ..errors import LeaseLost
@@ -50,12 +50,13 @@ class Runtime:
 
     @classmethod
     def create(cls, cfg: Config, llm: LLMClient, dsn: str | None = None, worker_id: str | None = None,
-               channel: Any = None, sandbox: Any = None, web: Any = None,
+               channel: Any = None, sandbox: Any = None, web: Any = None, skill_sandbox: Any = None,
                fallback: dict[str, LLMClient] | None = None) -> Runtime:
         dsn = dsn or cfg.db.worker_dsn
         conn = connect(dsn)
         env = ToolEnv(conn=conn, cfg=cfg, channel=channel or channels.from_config(cfg),
                       sandbox=sandbox if sandbox is not None else sandboxes.from_config(cfg),
+                      skill_sandbox=skill_sandbox or sandbox or sandboxes.from_config(cfg, strict=True),
                       web=web if web is not None else webs.from_config(cfg))
         registry = ToolRegistry(env)
         worker_id = worker_id or f"worker-{os.getpid()}-{uuid4().hex[:6]}"
@@ -96,7 +97,8 @@ class Heartbeat(threading.Thread):
         # temps d'un cycle, puis le dernier outil lancé juste avant sa fin, démarrages compris, et la vérification
         self.longest = (float(rt.cfg.limits.get("max_cycle_seconds", 300)) + 300
                         + max(float(rt.cfg.section("sandbox").get("max_timeout_seconds", 300)),
-                              float(rt.cfg.section("causal").get("max_total_seconds", 240))))
+                              float(rt.cfg.section("causal").get("max_total_seconds", 240)),
+                              2 * float(rt.cfg.section("skills").get("max_total_seconds", 240))))
 
     def run(self) -> None:
         try:
@@ -149,6 +151,7 @@ class Worker:
         tasks.recover_expired_leases(conn, rt.budget)
         sandbox_tool.recover(conn, rt.cfg)       # programmes interrompus avec leur cycle
         causal.recover(conn, rt.cfg)             # expériences interrompues de même
+        skills.recover(conn)                     # essais et usages de compétences
         tasks.ensure_open_review(conn)
         approvals.wake_decided(conn)             # décisions du propriétaire ou demandes expirées
         rt.delegation.sweep()                    # mandats échus, annulés ou orphelins (phase 5)

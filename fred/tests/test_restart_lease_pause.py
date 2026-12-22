@@ -45,13 +45,15 @@ def test_at08_two_workers_one_lease(make_rt):
 
 
 def test_at31_lease_renewed_during_a_long_call(make_rt, admin):
-    rt = make_rt([respond(call("finish_cycle", summary="fin"))], overrides={"limits": {"lease_seconds": 1}},
-                 delay_s=2.5)
+    rt = make_rt([respond(call("finish_cycle", summary="fin"))], overrides={"limits": {"lease_seconds": 2}},
+                 delay_s=4)
     other = make_rt([])
     task = make_step(rt.conn)
     t = threading.Thread(target=step, args=(rt,))
     t.start()
-    time.sleep(1.6)                                        # le bail initial (1 s) aurait expiré sans renouvellement
+    while not rt.llm.requests and t.is_alive():
+        time.sleep(0.05)
+    time.sleep(2.6)                                        # le bail initial (2 s) aurait expiré sans renouvellement
     assert tasks.claim_next(other.conn, other.worker_id, 60) is None
     t.join()
     assert not rt.lease_lost.is_set()
@@ -65,7 +67,8 @@ def test_lost_lease_stops_before_any_effect(make_rt, admin):
     task = make_step(rt.conn)
     t = threading.Thread(target=step, args=(rt,))
     t.start()
-    time.sleep(0.5)
+    while not rt.llm.requests and t.is_alive():            # l'appel est en cours : la tâche est bien réclamée
+        time.sleep(0.05)
     admin.execute("UPDATE tasks SET worker_id = 'voleur' WHERE id = %s", (task,))
     t.join()
     assert one(admin, "SELECT count(*) FROM artifacts") == 0

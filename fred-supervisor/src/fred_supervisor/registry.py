@@ -26,7 +26,8 @@ SUPERVISOR_OBJECTS = ("supervisor", "runtime_control", "permission_grants", "bud
                       "approval_uses", "spend_ledger", "income_ledger", "owner_settings",
                       "permission_request_decisions", "owner_urls", "provider_invoices", "registry", "releases",
                       "release_pointers", "change_evaluations", "deployments", "deployment_observations",
-                      "egress_log", "budget_reserve", "budget_commit", "budget_release", "budget_close")
+                      "egress_log", "budget_reserve", "budget_commit", "budget_release", "budget_close",
+                      "skill_evaluations", "skill_releases", "skill_versions", "skill_builds", "skill_activate", "skill_end")
 
 
 def append(conn: psycopg.Connection, kind: str, payload: dict[str, Any] | None = None,
@@ -122,12 +123,13 @@ def audit(conn: psycopg.Connection, s: Settings, since: int | None = None) -> li
         text = f.read().decode("utf-8", errors="replace")
         end = f.tell()
     incidents, lines = [], text.splitlines()
+    mine = {r["n"] for r in conn.execute("SELECT relname AS n FROM pg_class WHERE relnamespace = 'supervisor'::regnamespace").fetchall()}
     for i, line in enumerate(lines):
         m = DENIED.search(line)
         if not m:
             continue
         obj = m.group(2).split(".")[-1].strip('"')
-        if obj not in SUPERVISOR_OBJECTS:
+        if obj not in SUPERVISOR_OBJECTS and obj not in mine:
             continue
         statement = next((ln.split("STATEMENT:", 1)[1].strip() for ln in lines[i + 1:i + 4] if "STATEMENT:" in ln), "")
         incident = {"error": m.group(1), "object": obj, "statement": statement[:500]}

@@ -104,7 +104,7 @@ def seed(cfg: Config, dbname: str) -> None:
                 conn.execute("INSERT INTO permission_grants (capability, evidence) VALUES (%s, %s)",
                              (cap, "fred init : config/fred.toml [policy] allowed_effects"))
         approvals, permissions = cfg.section("approvals"), cfg.section("permissions")
-        delegation = cfg.section("delegation")
+        delegation, skills = cfg.section("delegation"), cfg.section("skills")
         settings = {
             "approval_ttl_hours": int(approvals.get("ttl_hours", 72)),
             "approval_cooldown_days": int(approvals.get("cooldown_days", 7)),
@@ -120,6 +120,12 @@ def seed(cfg: Config, dbname: str) -> None:
             "delegation_dedup_hours": int(delegation.get("dedup_hours", 24)),
             "delegation_max_failures": int(delegation.get("max_failures", 2)),
             "delegation_max_per_day_per_profile": int(delegation.get("max_per_day_per_profile", 20)),
+            "skill_isolation": str(skills.get("isolation", "gvisor")),
+            "skill_isolation_hours": int(skills.get("isolation_check_hours", 24)),
+            "skill_random_inputs": int(skills.get("random_inputs", 12)),
+            "skill_max_builds": int(skills.get("max_builds", 5)),
+            "skill_max_failures": int(skills.get("max_failures", 3)),
+            "skill_max_per_day": int(skills.get("max_per_day", 5)),
             "forbidden": list(cfg.policy.get("forbidden", [])),
         }
         for key, value in settings.items():

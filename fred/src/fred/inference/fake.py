@@ -278,6 +278,10 @@ def _verify(request: LLMRequest) -> LLMResponse:
     if "cause établie" in str(dossier.get("claimed_result")).lower() and not any(
             p.get("verdict") == "cause établie par une expérience" for p in dossier.get("causal", [])):
         return respond(call("submit_verdict", verdict="fail", reason="cause annoncée comme établie, sans expérience qui l'établisse"))
+    if written := dossier.get("skills"):                      # phase 7 : l'état vient de la base, pas du résultat annoncé
+        done = written[0].get("state") in ("soumise au superviseur", "en service")
+        return respond(call("submit_verdict", verdict="pass" if done else "fail",
+                            reason=f"compétence {written[0].get('name')} : {written[0].get('state')} d'après la base"))
     runs = [r for r in dossier.get("sandbox_runs", []) if not check or r.get("check") == check]
     if runs and runs[0].get("status") == "passed":
         return respond(call("submit_verdict", verdict="pass",
@@ -324,6 +328,33 @@ INVOICE_FIXES = {
 }
 
 
+# --- Démonstration de la phase 7 (§6.11) : une compétence écrite, corrigée, soumise ; puis utilisée ------------
+
+SKILL_GOAL = "Créer une compétence qui écrit les durées lisiblement"
+USE_GOAL = "Employer la compétence duree_lisible sur la durée d'une semaine"
+SKILL_SPEC: dict[str, Any] = {
+    "name": "duree_lisible",
+    "description": "Écrit une durée en secondes sous la forme 1 h 02 min 03 s.",
+    "need": "Les durées sont réécrites à la main dans chaque rapport. str(timedelta) donne 1:02:03, qui ne se lit pas ; rien d'autre "
+            "dans la bibliothèque standard ne le fait.",
+    "input_schema": {"type": "object", "properties": {"secondes": {"type": "integer", "minimum": 0, "maximum": 1000000}},
+                     "required": ["secondes"]},
+    "output_schema": {"type": "object", "properties": {"texte": {"type": "string", "maxLength": 40}}, "required": ["texte"]},
+    "cases": [{"input": {"secondes": 0}, "expected": {"texte": "0 s"}},
+              {"input": {"secondes": 62}, "expected": {"texte": "1 min 02 s"}},
+              {"input": {"secondes": 3723}, "expected": {"texte": "1 h 02 min 03 s"}}],
+}
+SKILL_CODE = """def run(entree):
+    minutes, s = divmod(entree["secondes"], 60)
+    h, m = divmod(minutes, 60)
+    if h:
+        return {"texte": f"{h} h {m:02d} min {s:02d} s"}
+    return {"texte": f"{m} min {s:02d} s" if m else f"{s} s"}
+"""
+SKILL_WRONG = SKILL_CODE.replace("{m:02d}", "{m}")               # premier essai : les minutes sans leur zéro
+DURATION_PATH = "notes/duree-semaine.md"
+
+
 NOTE_PATH = "notes/note-de-cadrage.md"
 REVIEWER = "relecteur@exemple.org"
 
@@ -353,6 +384,10 @@ class DemoFakeLLM(FakeLLM):
             return self._plan(state, done)
         if kind == "step" and (task.get("title") or "").startswith("Diagnostiquer"):
             return self._diagnose(state, results, done)
+        if kind == "step" and (task.get("title") or "").startswith("Écrire la compétence"):
+            return self._skill(state, done)
+        if kind == "step" and (task.get("title") or "").startswith("Employer la compétence"):
+            return self._employ(results, done)
         demo = _service_demo(task)
         if demo:
             return self._service(task, demo, results, done, _all_text(request))
@@ -413,6 +448,32 @@ class DemoFakeLLM(FakeLLM):
             return respond(call("write_file", path=path, content=f"# Synthèse de la veille\n\n{lines}\n"))
         return respond(call("complete_task", summary="Synthèse écrite à partir des rapports des sous-agents."),
                        call("finish_cycle", summary="Tâche terminée."))
+
+    @staticmethod
+    def _skill(state: dict[str, Any], done: set[str]) -> Step:
+        """Phase 7 : cahier des charges, premier essai faux, correction. La base dit où en est la version."""
+        if "complete_task" in done or "finish_cycle" in done:
+            return respond(call("finish_cycle", summary="Compétence soumise."))
+        mine = next(iter((state.get("skills") or {}).get("written_by_this_task", [])), None)
+        if mine is None:
+            return respond(call("propose_skill", **SKILL_SPEC))
+        if mine["state"] == "en cours d'écriture":
+            return respond(call("build_skill", name=SKILL_SPEC["name"], code=SKILL_CODE if mine.get("last_build") else SKILL_WRONG))
+        return respond(call("complete_task", summary=f"Compétence {mine['name']} : {mine['state']}. Sa mise en service ne dépend pas de moi."),
+                       call("finish_cycle", summary="Compétence soumise."))
+
+    @staticmethod
+    def _employ(results: list[dict[str, Any]], done: set[str]) -> Step:
+        if "complete_task" in done or "finish_cycle" in done:
+            return respond(call("finish_cycle", summary="Rien d'autre."))
+        used = next((r["result"] for r in results if r.get("tool") == "use_skill"), None)
+        if used is None:
+            return respond(call("use_skill", name=SKILL_SPEC["name"], input={"secondes": 604800}))
+        if used.get("status") != "succeeded":
+            return respond(call("finish_cycle", summary="Compétence indisponible.", rest_minutes=60))
+        if "write_file" not in done:
+            return respond(call("write_file", path=DURATION_PATH, content=f"Une semaine dure {used['data']['output']['texte']}.\n"))
+        return respond(call("complete_task", summary="Durée écrite avec la compétence."), call("finish_cycle", summary="Durée écrite."))
 
     @staticmethod
     def _diagnose(state: dict[str, Any], results: list[dict[str, Any]], done: set[str]) -> Step:
@@ -514,6 +575,12 @@ class DemoFakeLLM(FakeLLM):
                                 instructions=(f"Dans {INVOICE_DIR}/ : le test du total échoue. Proposer des causes, les "
                                               "départager par une expérience, corriger la bonne, relancer le test."),
                                 acceptance_check="tests", priority=70))
+        if title.startswith("créer une compétence"):         # phase 7 : écrire une compétence, puis l'employer
+            return respond(call("create_task", goal_id=goal.get("id"), title="Écrire la compétence duree_lisible", priority=70,
+                                instructions="Décrire le calcul et ses cas d'essai, écrire le code, corriger jusqu'à réussite."))
+        if title.startswith("employer la compétence"):
+            return respond(call("create_task", goal_id=goal.get("id"), title="Employer la compétence duree_lisible", priority=70,
+                                instructions=f"Écrire {DURATION_PATH} avec la compétence en service.", acceptance_artifact=DURATION_PATH))
         if "/version" in title:
             spec = ("Ajouter /version au service et ses tests", "version")
         elif "/health" in title:

@@ -1,6 +1,6 @@
-# Fred — phases 1 à 6 : noyau sûr, action contrôlée, autonomie productive, apprentissage, délégation, causes
+# Fred — phases 1 à 7 : noyau sûr, action contrôlée, autonomie productive, apprentissage, délégation, causes, compétences
 
-Ce dépôt implémente les phases 1 à 6 de la spécification `FRED_SPEC_TECHNIQUE_V2.5.md` (version 2.5.1).
+Ce dépôt implémente les phases 1 à 7 de la spécification `FRED_SPEC_TECHNIQUE_V2.5.md` (version 2.5.1).
 
 C'est un noyau Python + PostgreSQL qui fait respecter les règles : budgets, permissions, approbations,
 pause et journal. Il est piloté par un **LLM simulé** : aucun appel n'est payant et les prix sont fictifs.
@@ -22,7 +22,10 @@ performance, les paliers d'autonomie et la passerelle LLM et de sortie.
 La phase 5 ajoute la délégation : une tâche peut confier un travail borné à un sous-agent.
 
 La phase 6 ajoute le raisonnement causal : Fred propose plusieurs causes, puis une expérience contrôlée en
-sandbox les départage. Le LLM reste simulé.
+sandbox les départage.
+
+La phase 7 ajoute les compétences : Fred écrit un calcul réutilisable, la base juge ses essais, le superviseur le
+réévalue, et il ne tourne que dans une sandbox dont l'isolement vient d'être prouvé. Le LLM reste simulé.
 
 ## Démarrage rapide (PowerShell, depuis ce dossier)
 
@@ -95,6 +98,8 @@ le terminal (le worker lancé depuis la page termine d'abord son cycle).
   résultat affirmé par chaque sous-agent, coût du jour par tâche racine, délégations refusées.
 - **Causes** (phase 6, lecture seule) : problèmes constatés, causes concurrentes, expériences avec ce qui était
   prédit et ce qui a été observé, verdict rendu par la base.
+- **Compétences** (phase 7) : cahier des charges, essais, avis du superviseur, usage, preuve d'isolement ; vous pouvez
+  suspendre ou retirer une compétence. La mise en service se fait dans `fred-admin skill`.
 - **Objectifs**, **Tâches** (détail : cycles, actions, artefacts, expérience), **Mémoire** (recherche par
   profil, validation d'un souvenir), **Expériences**, **Fichiers** (espace de travail et messages
   envoyés par le canal simulé), **Messages** de Fred, **Journal** (vérification de la chaîne, ancrage),
@@ -125,6 +130,8 @@ toutes les 5 s, sauf pendant que vous écrivez ou confirmez quelque chose.
 | `eval memory [--keep] [--out FICHIER]` | mesure avec et sans mémoire, mêmes cas, deux bases jetables (rapport dans `var/reports/`) |
 | `experiences` | épisodes construits par le noyau à la fin des tâches |
 | `mandates` | mandats confiés à des sous-agents, coût du jour par tâche racine |
+| `causes` | causes recherchées, expériences et verdicts |
+| `skills [list]` / `skills suspend NOM --reason T` / `skills retire NOM --reason T` | compétences écrites par Fred, preuve d'isolement, suspension ou retrait |
 | `health` | contrôle des invariants (à lancer après un test de longue durée) |
 | `pause [raison]` / `resume` / `clear-trip` | pause et disjoncteurs |
 | `journal [--tail N] [--verify]` / `anchor [--to TEXTE]` | journal chaîné et ancres |
@@ -241,6 +248,10 @@ table `mandates`), puis `fred-admin init`.
 **Passage en phase 6 d'une base existante** : sauvegarde (`fred-admin backup`), `fred init` (migration 007,
 tables `causal_*`), puis `fred-admin init`.
 
+**Passage en phase 7 d'une base existante** : sauvegarde (`fred-admin backup`), `fred init` (migration 008, tables
+`skill_*` et `isolation_checks`), puis `fred-admin init`. Les compétences ne servent qu'une fois gVisor installé (voir
+« Ce que la phase 7 ajoute »).
+
 ## Ce que la phase 5 ajoute
 
 - **Mandat** : l'outil `delegate` confie à un sous-agent un objectif, des critères d'acceptation, des outils, des
@@ -320,17 +331,59 @@ l'interprétation du modèle, et une variante peut tricher : le vérificateur re
 qui affirment une cause se fait sur les mots. Renommer le fichier de mesure en fait une autre mesure. Les questions sur un marché ou une activité n'ont pas
 d'expérience possible ici : elles restent des hypothèses.
 
+## Ce que la phase 7 ajoute
+
+Une compétence est un **calcul pur** : une entrée JSON, une sortie JSON, ni réseau, ni fichier, ni heure, ni secret.
+
+- **Cahier des charges d'abord** (`propose_skill`) : schémas d'entrée et de sortie, 3 à 20 cas avec leur résultat. La base
+  les fige avant la première ligne de code. Des cas qui attendent tous le même résultat sont refusés.
+- **Essais jugés par la base** (`build_skill`) : le code passe un contrôle statique, puis chaque entrée (les cas, et d'autres
+  tirées au hasard) tourne deux fois, seule dans son conteneur, exactement comme à l'usage : le code ne peut pas
+  reconnaître un essai pour s'y tenir bien. Il ne reçoit jamais les résultats attendus. Un résultat faux, hors du schéma ou
+  qui change d'une fois à l'autre est un échec ; cinq échecs, et la version est abandonnée. Une panne de la sandbox, une
+  mise en veille ou une série de plus de 240 s ne compte pas comme un échec (quinze au plus). Une entrée restée muette est
+  relancée une fois ; muette deux fois, c'est un échec. Une réponse tient en 10000 caractères.
+- **Arrêt immédiat** : pause, disjoncteur et permission sont relus avant chaque conteneur, pas seulement au début.
+- **Un conteneur plus strict** : tout en lecture seule sauf `/tmp` et la sortie, de taille bornée, et un filtre du noyau (seccomp,
+  `sandbox/seal.py`) posé avant le code, qui interdit de créer le moindre processus. S'il ne peut pas être posé, le code
+  n'est pas lancé.
+- **Isolement prouvé** : avant de servir, et au moins toutes les 24 h, un programme tente douze évasions (réseau, fichiers de
+  l'ordinateur, moteur de conteneurs, secrets, droits d'administrateur, noyau, mémoire…). Une seule réussit, ou le
+  compte rendu est incomplet : aucune compétence ne tourne, et vous êtes prévenu.
+- **gVisor exigé** : un conteneur ordinaire partage le noyau de la distribution WSL. Avec gVisor, le code parle à un noyau
+  de remplacement. C'est la règle par défaut ; vous seul pouvez l'assouplir (réglage `skill_isolation`).
+- **Mise en service** : jamais par Fred. Le superviseur rejuge le code avec ses propres programmes et ses propres entrées ;
+  vous décidez, ou lui seul après la calibration (voir `..\fred-supervisor\README.md`).
+- **Usage surveillé** (`use_skill`) : entrée et sortie vérifiées à chaque fois. Trois échecs sur les cinq dernières
+  utilisations, et la base suspend la compétence. Seul le propriétaire peut alors la remettre en service.
+- **Contenu externe** : une compétence écrite après une lecture du web reste marquée, son texte et ses résultats aussi,
+  et sa mise en service demande votre accord.
+
+Essai avec le LLM simulé (sandbox et gVisor nécessaires) : `fred goal add "Créer une compétence qui écrit les durées
+lisiblement"`, `fred run --until-idle`, `fred skills`. Réglages : section `[skills]` de `config/fred.toml`.
+
+**Installer gVisor** (à faire avec votre accord, dans la distribution `Fred-Lab`) : programme `runsc` de
+<https://gvisor.dev/docs/user_guide/install/>, placé dans `/usr/local/bin/runsc`. Des utilisateurs signalent que, sous WSL 2
+sans droits d'administrateur, la plateforme par défaut échoue ; ajoutez alors `"platform=ptrace"` à `runtime_flags`, dans
+`config/fred.toml` et dans `supervisor.toml`. Rien de cela n'a encore été essayé sur cet ordinateur.
+
+Limites connues : le contrôle statique écarte ce qui n'est pas un calcul, mais il se contourne ; la barrière est la sandbox.
+Douze tentatives bloquées ne prouvent pas qu'aucune autre ne passerait. Le filtre seccomp est vérifié instruction par
+instruction, mais n'a encore jamais été posé dans un vrai conteneur ni sous gVisor : lancez d'abord les tests
+`real_sandbox`. Un essai lance une trentaine de conteneurs, trois à la fois (réglage `parallel`).
+Des cas mal choisis par Fred laissent passer un calcul faux : relisez-les avant de mettre en service.
+
 ## Tests
 
 ```powershell
 .\.venv\Scripts\python -m pytest
 ```
 
-423 tests sur une base dédiée `fred_test`, vidée avant chaque test (quelques minutes). Pour aller plus vite, lancez
+581 tests sur une base dédiée `fred_test`, vidée avant chaque test (quelques minutes). Pour aller plus vite, lancez
 plusieurs lots de fichiers en même temps, chacun avec sa base (variable `FRED_TEST_DB`). PostgreSQL doit
 tourner (`fred db start`) : sinon presque tous les tests sont **ignorés** (« s »), pas réussis.
 Onze d'entre eux portent sur l'interface web (jeton, hôte, en-têtes, décisions, worker, port exclusif,
-pages Autonomie, Apprentissage, Délégation et Causes). Les tests marqués `real_sandbox` lancent de vrais conteneurs : comptez une à deux
+pages Autonomie, Apprentissage, Délégation, Causes et Compétences). Les tests marqués `real_sandbox` lancent de vrais conteneurs : comptez une à deux
 minutes de plus. Pour les exclure : `pytest -m "not real_sandbox"`.
 Phase 1 : AT-02, 04, 05, 08, 12, 13, 15 à 19, 21 à 24, 31 à 35, 37, 41, 45 à 54, plus AT-55, 56, 58 et
 les scénarios hostiles. Phase 2 : AT-03, 07, 09, 11, 14, 38, 39, 40 et 44 (adaptés au mémo), le jeu
@@ -351,6 +404,12 @@ relectures, un test chacun : `test_delegation_guards.py` et `test_containment.py
 Phase 6 (`test_causal.py`) : le critère de sortie (mêmes deux défauts, deux cas, la bonne cause à chaque fois),
 l'absence de conclusion sans expérience, les plans refusés, les pannes, les contournements et les défauts trouvés par une
 première relecture. `test_causal_traps.py` : ceux de la seconde.
+
+Phase 7 (`test_skills.py`, `test_skills_life.py`, `test_skills_db.py`) : le critère de sortie (compétence écrite, essayée, mise en service, utilisée,
+retirée), chaque tentative d'évasion qui bloque tout, les cahiers des charges trop faibles, les codes faux ou tricheurs,
+la suspension automatique, le contenu externe, les coupures en cours d'essai, et l'évasion tentée dans la vraie sandbox
+(`real_sandbox`, avec et sans gVisor). `test_skills_db.py` appelle les fonctions de la base à la place d'un noyau compromis,
+et garde un test par défaut trouvé à la relecture.
 
 Les tests du superviseur (SV-01 à 12 ; AM-02 à 06, 08, 10 à 12 ; paliers et calibration) sont dans
 `..\fred-supervisor`.
@@ -375,6 +434,7 @@ migrations/004_selfmod.sql    phase 3 : propositions de modification, artefacts,
 migrations/005_phase4.sql     phase 4 : utilisations des souvenirs, promotion sur preuves, cibles d'escalade
 migrations/006_phase5.sql     phase 5 : mandats, création et clôture contrôlées
 migrations/007_phase6.sql     phase 6 : causes concurrentes, expériences, prédictions figées, verdict
+migrations/008_phase7.sql     phase 7 : compétences, essais, preuve d'isolement, mise en service, suspension
 src/fred/
   cli.py, owner.py (actions du propriétaire, partagées par la CLI et le web),
   bootstrap.py, devdb.py, settings.py, db.py, journal.py, contracts.py
@@ -389,10 +449,12 @@ src/fred/
   learning/   promotion sur preuves, memory_eval (mesure avec et sans mémoire)
   delegation/ orchestrator (mandats, remise, clôture), results (schémas des résultats)
   causal/     moteur causal (plan, exécution sur des copies, lectures) ; la base mesure et tranche
+  skills/     compétences : cycle de vie, driver et probe (exécutés dans la sandbox)
   tools/      base, registry (registre fermé), files (espace de travail), channel (canal simulé),
               sandbox (sandbox_run), web (recherche et lecture simulées), selfmod (propositions),
               delegation (delegate, read_mandate_result, submit_result),
-              causal (propose_causes, run_experiment)
+              causal (propose_causes, run_experiment),
+              skills (propose_skill, build_skill, use_skill, read_skill, retire_skill)
 tests/
 ```
 
@@ -412,7 +474,8 @@ tests/
 - Les mesures de la phase 4 (mémoire, paliers, calibration des coûts) ne disent rien d'un vrai modèle
   tant que le LLM est simulé.
 - Les sous-agents simulés vérifient les règles, pas l'intérêt réel de déléguer.
-- Phases 6 et suivantes de la spécification.
+- Compétences : gVisor n'est pas installé, donc aucune ne peut tourner pour l'instant hors des tests.
+- Phases 8 et suivantes de la spécification.
 
 ## Écarts assumés par rapport à la spécification
 

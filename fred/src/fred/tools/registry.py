@@ -31,6 +31,7 @@ from .delegation import DELEGATION_TOOLS
 from .files import ListFiles, ReadFile, WriteFile
 from .sandbox import SandboxRun, changed_since
 from .selfmod import SELFMOD_TOOLS
+from .skills import SKILL_TOOLS
 from .web import FetchUrl, WebSearch
 
 __all__ = ["ToolEnv", "ToolRegistry", "TOOL_CLASSES", "InternalTool"]
@@ -664,7 +665,7 @@ TOOL_CLASSES: tuple[type[InternalTool], ...] = (
     FinishCycle, ReviewTask,
     ReassessGoal, RecordAllocation, JustifyBalance, RequestPermission, WriteFile, ReadFile, ListFiles,
     GrantPermission, ExportSelf, SendMessage, SandboxRun, WebSearch, FetchUrl, *DELEGATION_TOOLS, *CAUSAL_TOOLS,
-    *SELFMOD_TOOLS)
+    *SELFMOD_TOOLS, *SKILL_TOOLS)
 
 
 class ToolRegistry:

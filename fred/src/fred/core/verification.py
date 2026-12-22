@@ -15,7 +15,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from .. import causal, journal
+from .. import causal, journal, skills
 from ..contracts import ActorContext, LLMRequest, Money, ReservationKind, TaskProfile, ToolSpec
 from ..errors import BudgetExceeded, InvalidModelOutput, LLMUnavailable
 from ..inference import pricing
@@ -27,6 +27,7 @@ SYSTEM = ("Tu es le vérificateur indépendant de Fred. Tu ne connais que le dos
           "(causal) ; sinon elle doit être présentée comme une hypothèse. Ce verdict vaut pour la mesure menée seulement : "
           "juge si elle représente le problème posé (un programme écrit par la tâche elle-même ne prouve rien du monde "
           "réel) et si la variante corrige la cause au lieu d'imposer la bonne valeur ou de changer ce que la mesure lit. "
+          "Une compétence n'est en service, et ses essais réussis, que si skills le dit : la soumettre ne suffit pas. "
           "Réponds uniquement avec l'outil submit_verdict.")
 
 
@@ -61,7 +62,8 @@ def required(conn: Any, task: dict[str, Any], claimed: str | None = None, said: 
             {"task": task["id"]}).fetchall() if not a["name"].endswith(".py")):           # un commentaire de code n'annonce rien
         return True
     return conn.execute(f"""SELECT 1 WHERE EXISTS (SELECT 1 FROM sandbox_runs WHERE {OWN_OR_MANDATE})
-                               OR EXISTS (SELECT 1 FROM causal_problems WHERE task_id = %(task)s)""",
+                               OR EXISTS (SELECT 1 FROM causal_problems WHERE task_id = %(task)s)
+                               OR EXISTS (SELECT 1 FROM skill_versions WHERE task_id = %(task)s)""",
                         {"task": task["id"]}).fetchone() is not None
 
 
@@ -83,6 +85,7 @@ def dossier(conn: Any, task: dict[str, Any], claimed: str | None, cfg: Any = Non
         {"task": task["id"]}).fetchone()
     said = said if said and said != claimed and causal.claims_cause(said) else None
     searched = causal.for_verifier(conn, task["id"], f"{claimed or ''}\n{said or ''}", cfg)
+    written = skills.for_verifier(conn, task["id"])
     own = sum(not p.get("from_another_task") for p in searched)
     return {
         "task": {"title": task.get("title"), "instructions": payload.get("instructions"),
@@ -102,6 +105,7 @@ def dossier(conn: Any, task: dict[str, Any], claimed: str | None, cfg: Any = Non
                              for k in ("stdout", "stderr")},
                           "at": r["created_at"].isoformat()} for r in runs],
         **({"causal": searched} if searched else {}),
+        **({"skills": written} if written else {}),
     }
 
 

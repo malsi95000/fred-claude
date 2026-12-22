@@ -1081,7 +1081,7 @@ def test_a_frozen_worker_stops_beating(make_rt, admin, cfg, monkeypatch):
     monkeypatch.setattr(worker.Heartbeat, "BEAT_S", 0.1)
     rt = make_rt()
     hb = worker.Heartbeat(rt, make_step(admin), 300)
-    assert hb.longest == 900
+    assert hb.longest == 1080                              # 300 + 300, et deux séries d'essais d'une compétence
     hb.longest = 0
     monkeypatch.setattr(worker.tasks, "heartbeat", lambda *a: True)
     hb.start()

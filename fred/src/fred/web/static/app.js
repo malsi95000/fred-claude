@@ -102,7 +102,7 @@ const TONE = {
   failed: "bad", denied: "bad", unknown: "bad", failure: "bad", abandoned: "bad", refused: "bad",
   blocker: "bad", alert: "warn", "échec": "bad", refuted: "bad",
   passed: "ok", timeout: "bad", error: "bad", submitted: "info", developing: "info", needs_review: "warn",
-  rejected: "bad", withdrawn: "", budget_exhausted: "bad", conclusive: "ok", undecided: "warn", inconclusive: "warn",
+  rejected: "bad", bad: "bad", warn: "warn", withdrawn: "", budget_exhausted: "bad", conclusive: "ok", undecided: "warn", inconclusive: "warn",
 };
 function badge(value, label) {
   return h("span", { class: "badge " + (TONE[value] || ""), text: label || LABELS[value] || value });
@@ -163,7 +163,7 @@ function argsTable(args) {
 
 const TABS = [
   ["dashboard", "Tableau de bord"], ["decide", "À décider"], ["goals", "Objectifs"], ["tasks", "Tâches"],
-  ["autonomy", "Autonomie"], ["learning", "Apprentissage"], ["delegation", "Délégation"], ["causes", "Causes"],
+  ["autonomy", "Autonomie"], ["learning", "Apprentissage"], ["delegation", "Délégation"], ["causes", "Causes"], ["skills", "Compétences"],
   ["memory", "Mémoire"], ["experiences", "Expériences"], ["files", "Fichiers"], ["outbox", "Messages"],
   ["journal", "Journal"], ["permissions", "Permissions"], ["health", "Santé"],
 ];
@@ -693,6 +693,47 @@ views.causes = async () => {
     h("div", { class: "page-head" }, h("h1", { text: "Causes" }),
       h("span", { class: "muted small", text: "Fred propose des causes et leurs prédictions ; la base mesure et rend le verdict. Sans expérience, une cause reste une hypothèse." })),
     d.problems.length ? d.problems.map(problem) : card("Problèmes", empty("Aucune cause recherchée pour l'instant.")));
+};
+
+views.skills = async () => {
+  const d = await api("/api/skills");
+  const STATE = { draft: ["running", "en cours d'écriture"], submitted: ["waiting_owner", "soumise au superviseur"], abandoned: ["abandoned", "abandonnée"],
+                  withdrawn: ["withdrawn", "retirée avant service"], replaced: ["withdrawn", "remplacée"], suspended: ["bad", "suspendue"], retired: ["withdrawn", "retirée"] };
+  const BUILD = { testing: "essais en cours", refused: "refusé au contrôle statique", failed: "essais en échec", passed: "essais réussis", error: "essais interrompus" };
+  const VERDICT = { passed: ["ok", "acceptée"], needs_review: ["warn", "à relire par vous"], rejected: ["rejected", "rejetée"] };
+  const BY = { owner: "vous", supervisor_policy: "le superviseur", fred: "Fred", database: "la base, après trop d'échecs" };
+  const LEVEL = { none: ["bad", "non prouvé"], container: ["warn", "conteneur"], gvisor: ["ok", "gVisor"] };
+  const skill = v => {
+    const reason = input("Raison");
+    const stop = (how, label, done) => confirmButton(label, "Confirmer", () => act("/api/skills/end", { name: v.name, how, reason: reason.value }, done), "danger small");
+    return h("section", { class: "card" },
+      h("div", { class: "row" }, h("strong", { class: "mono", text: `${v.name} v${v.number}` }),
+        v.active ? badge("ok", "en service") : badge(...STATE[v.ended || v.state]), v.verdict ? badge(...VERDICT[v.verdict]) : null,
+        v.untrusted ? badge("waiting_owner", "écrite après une lecture externe") : null, h("span", { class: "muted small", text: dt(v.created_at) })),
+      h("div", { class: "stack", style: "margin-top:8px" },
+        fredText("Ce qu'elle fait", v.description), fredText("Pourquoi", v.need),
+        kv([["Pour la tâche", v.task], ["Essais", v.builds ? `${v.builds}, dernier : ${BUILD[v.build_status]}` : "aucun"],
+            v.build_reason ? ["Motif de l'échec", v.build_reason] : null,
+            v.reasons && v.reasons.length ? ["Superviseur", v.reasons.join(" ; ")] : null,
+            v.active_from ? ["Mise en service", `${full(v.active_from)}, par ${BY[v.decided_by]}`] : null,
+            v.ended ? ["Fin de service", `${full(v.active_to)}, par ${BY[v.ended_by]}${v.end_reason ? " : " + v.end_reason : ""}`] : null,
+            ["Utilisations", v.uses ? `${v.uses}, dont ${v.failures} en échec` : "aucune"]]),
+        h("details", {}, h("summary", { text: "Schémas, cas d'essai et code" }),
+          h("pre", { text: `entrée : ${json(v.input_schema)}\nsortie : ${json(v.output_schema)}` }),
+          table(["Entrée", "Résultat attendu"], v.cases.map(c => [h("span", { class: "mono small", text: JSON.stringify(c.input) }), h("span", { class: "mono small", text: JSON.stringify(c.expected) })])),
+          v.code ? h("pre", { text: v.code }) : null),
+        v.active ? h("div", { class: "row" }, reason, stop("suspended", "Suspendre", "Compétence suspendue."), stop("retired", "Retirer", "Compétence retirée.")) : null,
+        !v.active && v.state === "submitted" && !v.ended ? h("p", { class: "muted small", text: `Évaluer puis mettre en service : fred-admin skill evaluate ${v.id.slice(0, 8)}, fred-admin skill activate ${v.id.slice(0, 8)}` }) : null));
+  };
+  const i = d.isolation;
+  return h("div", {},
+    h("div", { class: "page-head" }, h("h1", { text: "Compétences" }),
+      h("span", { class: "muted small", text: "Calculs écrits par Fred : cahier des charges figé avant le code, essais jugés par la base, mise en service par le superviseur ou par vous, exécution toujours en sandbox." })),
+    card("Isolement de la sandbox", i ? h("div", { class: "stack" },
+      h("div", { class: "row" }, badge(...LEVEL[i.level]), h("span", { class: "muted small", text: `éprouvé le ${full(i.created_at)} (${i.runner}${i.runtime ? ", " + i.runtime : ""})` })),
+      i.escaped.length ? h("div", { class: "notice bad", text: `Tentatives d'évasion réussies : ${i.escaped.join(", ")}. Aucune compétence n'est exécutée.` })
+        : h("p", { class: "small", text: `${Object.keys(i.attempts).length} tentatives d'évasion, toutes bloquées.` })) : empty("Pas encore éprouvé : il le sera avant la première exécution.")),
+    d.versions.length ? d.versions.map(skill) : card("Compétences", empty("Fred n'a encore écrit aucune compétence.")));
 };
 
 views.experiences = async () => {

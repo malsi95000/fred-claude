@@ -8,7 +8,7 @@ import sys
 import time
 from typing import Any
 
-from . import autodeploy, backups, control, db, deploy, evaluate, gateway, performance, registry, releases
+from . import autodeploy, backups, control, db, deploy, evaluate, gateway, performance, registry, releases, skills
 from .settings import Settings, load, write_default
 
 
@@ -97,10 +97,21 @@ def cmd_resume(s: Settings, a: argparse.Namespace) -> None:
 
 def cmd_watch(s: Settings, a: argparse.Namespace) -> None:
     runner = performance.default_runner(s)
-    rounds, last_auto = 0, None
+    rounds, last_auto, seen = 0, None, 0.0
     with _conn(s) as conn:
-        while True:
+        def health() -> None:
+            nonlocal seen
+            seen = time.monotonic()
             print(f"{time.strftime('%H:%M:%S')} {control.watch_once(conn, s)}")
+
+        def tick() -> None:                                       # pendant une longue évaluation de compétence
+            if time.monotonic() - seen >= a.interval:
+                try:
+                    health()
+                except Exception as exc:  # noqa: BLE001 - ne doit pas être compté contre la compétence en cours
+                    print(f"  surveillance en échec : {exc}")
+        while True:
+            health()
             for inc in registry.audit(conn, s):
                 print(f"  INCIDENT écriture refusée : {inc['error']} — {inc['statement'][:120]}")
             if rounds % max(1, a.performance_every) == 0:         # issues vérifiées et paliers (§6.10, D17)
@@ -113,6 +124,11 @@ def cmd_watch(s: Settings, a: argparse.Namespace) -> None:
                               f"{c['max_stage_eur']} €)")
                 except Exception as exc:  # noqa: BLE001 - la surveillance de santé passe avant
                     print(f"  évaluation de la performance en échec : {exc}")
+            if rounds % max(1, a.performance_every) == 0:         # compétences soumises par Fred (phase 7)
+                try:
+                    _print_skill_round(skills.round_(conn, s, tick=tick))
+                except Exception as exc:  # noqa: BLE001
+                    print(f"  évaluation des compétences en échec : {exc}")
             try:                                                  # déploiement automatique (D19, verrou d'isolement)
                 auto = autodeploy.check(conn, s)
                 if (auto["state"], auto.get("waiting")) != last_auto and auto["state"] != "idle":
@@ -124,6 +140,15 @@ def cmd_watch(s: Settings, a: argparse.Namespace) -> None:
             if a.once:
                 return
             time.sleep(a.interval)
+
+
+def _print_skill_round(r: dict[str, Any]) -> None:
+    for j in r["judged"]:
+        print(f"  compétence {j['version']['name']} v{j['version']['number']} évaluée : {j['verdict']}")
+    for v in r["activated"]:
+        print(f"  COMPÉTENCE {v['name']} v{v['number']} mise en service par le superviseur")
+    if r["waiting"] or r["why"]:
+        print(f"  compétences : {r['waiting']} attend(ent) votre décision (`skill activate`)" + (f" — {r['why']}" if r["why"] else ""))
 
 
 def _auto_line(r: dict[str, Any]) -> str:
@@ -358,6 +383,49 @@ def cmd_change(s: Settings, a: argparse.Namespace) -> None:
                 print(deploy.run_canary(conn, s))
 
 
+def cmd_skill(s: Settings, a: argparse.Namespace) -> None:
+    with _conn(s) as conn:
+        if a.action == "list":
+            for v in skills.listing(conn) if skills.installed(conn) else []:
+                state = "en service" if v["active"] else {"replaced": "remplacée", "suspended": "suspendue", "retired": "retirée"}.get(
+                    v["ended"], {"draft": "en écriture", "submitted": "soumise", "abandoned": "abandonnée", "withdrawn": "retirée"}[v["state"]])
+                print(f"  {str(v['id'])[:8]} {v['name']} v{v['number']} [{state}] évaluation : {v['verdict'] or '-'}, {v['uses']} utilisation(s)"
+                      + (" (contenu externe)" if v["untrusted"] else "") + (f" — {skills.shown(v['reason'])}" if v["ended"] and v["reason"] else ""))
+            return
+        if not a.id:
+            raise SystemExit("Identifiant ou nom attendu.")
+        if a.action == "show":
+            v = skills.load(conn, a.id)
+            print(f"{v['name']} v{v['number']} — {skills.shown(v['description'])}\nBesoin : {skills.shown(v['need'])}\nEntrée : {skills.shown(json.dumps(v['input_schema'], ensure_ascii=False))}\n"
+                  f"Sortie : {skills.shown(json.dumps(v['output_schema'], ensure_ascii=False))}")
+            for c in v["cases"]:
+                print(skills.shown(f"  {json.dumps(c['input'], ensure_ascii=False)} -> {json.dumps(c['expected'], ensure_ascii=False)}"))
+            print(f"Code ({_short(v['code_hash'])}) :\n{skills.margin(v['code'] or '(aucun code accepté)')}")
+            for f in skills.static_checks(v["code"] or ""):
+                print(f"  [écarté] {f}")
+        elif a.action == "evaluate":
+            r = skills.judge(conn, s, a.id)
+            print(f"Verdict : {r['verdict']} ({r['version']['name']} v{r['version']['number']}, isolement {r['isolation']})")
+            for reason in r["reasons"]:
+                print(f"  - {reason}")
+            if r["suspended"]:
+                print("Elle était en service : je l'ai suspendue."
+                      + ("" if r["verdict"] == "rejected" else " Un rejet précédent l'avait déjà écartée ; `skill activate` la remet en service."))
+            elif r["pending"]:
+                print(f"Fred ne peut déjà plus l'employer, mais sa suspension n'a pas pu être inscrite : {r['pending']}. "
+                      "La surveillance (`watch`) la reprendra.")
+        elif a.action == "activate":
+            v = skills.activate(conn, a.id, accept_review=a.accept_review)
+            print(f"{v['name']} v{v['number']} est en service. Elle tourne toujours en sandbox.")
+        elif a.action == "restore":
+            v = skills.restore(conn, a.id)
+            print(f"{v['name']} v{v['number']} est de nouveau en service."
+                  + (f" Sautée(s), car suspendue(s) ou retirée(s) : {', '.join(v['skipped'])}." if v["skipped"] else ""))
+        else:
+            skills.end(conn, a.id, {"suspend": "suspended", "retire": "retired"}[a.action], a.reason or "décision du propriétaire")
+            print(f"{a.id} : {'suspendue' if a.action == 'suspend' else 'retirée'}.")
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="fred-admin", description="Superviseur de Fred (V2.5) — commandes du propriétaire")
     sub = p.add_subparsers(dest="command", required=True)
@@ -385,6 +453,12 @@ def build_parser() -> argparse.ArgumentParser:
     eg.set_defaults(func=cmd_egress)
     sub.add_parser("autodeploy", help="déploiement automatique : calibration, isolement, attente").set_defaults(
         func=cmd_autodeploy)
+    sk = sub.add_parser("skill", help="compétences : list, show, evaluate, activate, suspend, retire, restore")
+    sk.add_argument("action", choices=["list", "show", "evaluate", "activate", "suspend", "retire", "restore"])
+    sk.add_argument("id", nargs="?", help="identifiant, « nom vN », ou nom pour suspend, retire et restore")
+    sk.add_argument("--accept-review", action="store_true", help="mettre en service malgré un verdict needs_review")
+    sk.add_argument("--reason")
+    sk.set_defaults(func=cmd_skill)
     pf = sub.add_parser("performance", help="issues vérifiées, taux avec intervalle, calibration, paliers")
     pf.add_argument("--round", action="store_true", help="faire d'abord une ronde (instantanés, vérifications)")
     pf.add_argument("--json", action="store_true")
@@ -432,7 +506,8 @@ def main(argv: list[str] | None = None) -> None:
     from .deploy import DeployError
     from .evaluate import EvaluationError
     from .releases import ReleaseError
+    from .skills import SkillError
     try:
         args.func(load(), args)
-    except (ControlError, DeployError, EvaluationError, ReleaseError, backups.BackupError) as exc:
+    except (ControlError, DeployError, EvaluationError, ReleaseError, SkillError, backups.BackupError) as exc:
         raise SystemExit(str(exc)) from None

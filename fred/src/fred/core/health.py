@@ -91,6 +91,12 @@ def check(conn: psycopg.Connection) -> list[dict[str, Any]]:
     n = conn.execute("""SELECT count(DISTINCT r.experiment_id) AS n FROM causal_runs r JOIN causal_predictions q
                         ON q.experiment_id = r.experiment_id AND q.created_at >= r.started_at""").fetchone()["n"]
     add("prédictions antérieures aux expériences", n == 0, f"{n} expérience(s)")
+    n = conn.execute("""SELECT count(*) AS n FROM skill_releases r WHERE active_to IS NULL
+                        AND NOT EXISTS (SELECT 1 FROM skills_active s WHERE s.release_id = r.id)""").fetchone()["n"]
+    add("compétences en service conformes à leur évaluation", n == 0, f"{n} compétence(s)")
+    n = conn.execute("""SELECT count(*) AS n FROM skill_runs r JOIN isolation_checks i ON i.id = r.check_id
+                        WHERE i.escaped <> '{}' OR i.created_at > r.started_at""").fetchone()["n"]
+    add("aucune compétence exécutée sans isolement prouvé", n == 0, f"{n} exécution(s)")
     n = conn.execute("SELECT count(*) AS n FROM safety_trips WHERE cleared_at IS NULL").fetchone()["n"]
     add("aucun disjoncteur ouvert", n == 0, f"{n} disjoncteur(s) : fred status", level="avertissement")
     return out

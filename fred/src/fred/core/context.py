@@ -12,7 +12,7 @@ from typing import Any
 
 import psycopg
 
-from .. import causal
+from .. import causal, skills
 from ..contracts import ActorContext, LLMRequest, Mandate, ModelChoice, TaskProfile
 from ..db import dumps, set_actor
 from ..economics import balance, stages
@@ -89,6 +89,8 @@ class ContextBuilder:
             state["mandates"] = [{**m, "status": m["status"] or "active"} for m in mandates]
         if task["kind"] == "step" and (searched := causal.for_context(conn, task["id"])):
             state["causal"] = searched
+        if task["kind"] == "step" and (known := skills.for_context(conn, task["id"])):
+            state["skills"] = known
         if task["kind"] == "review":
             state["needs_review_tasks"] = conn.execute(
                 """SELECT id, title, stagnant_cycles, cycles_since_review FROM tasks
@@ -195,6 +197,8 @@ class ContextBuilder:
         tools = self.registry.specs(task["kind"])
         if not causal.searching(conn, task["id"]):          # définition longue, payée à chaque appel : seulement si utile
             tools = [t for t in tools if t.name != "run_experiment"]
+        shown = skills.tools_shown(conn, task["id"])
+        tools = [t for t in tools if t.name in shown or not t.name.endswith("_skill")]
         return LLMRequest(profile=TaskProfile(task["profile"]), prompt_version=self.prompt_version,
                           system_blocks=[self.directive, self.rules_summary(conn)],
                           tools=tools, messages=messages,

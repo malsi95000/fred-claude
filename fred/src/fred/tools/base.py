@@ -19,6 +19,7 @@ class ToolEnv:
     cfg: Config
     channel: Any = None                      # canal de messages (simulé tant que D9 n'est pas tranchée)
     sandbox: Any = None                      # exécuteur de la sandbox (phase 3)
+    skill_sandbox: Any = None                # celui des compétences, à l'isolement renforcé (phase 7)
     web: Any = None                          # fournisseur web (simulé tant qu'aucun n'est choisi)
     cycle_id: UUID | None = None
     deadline: float | None = None            # fin du temps alloué au cycle (time.monotonic)
@@ -63,6 +64,17 @@ def fail(code: str, message: str, **extra: Any) -> ToolResult:
     return ToolResult(status="failed", error_code=code, data={"message": message, **extra})
 
 
+def without_titles(schema: Any) -> Any:
+    """Schéma sans les titres que pydantic déduit du nom de chaque champ : payés à chaque appel, ils n'apprennent rien au modèle.
+    Un champ qui s'appelle lui-même « title » reste."""
+    if isinstance(schema, list):
+        return [without_titles(x) for x in schema]
+    if not isinstance(schema, dict):
+        return schema
+    return {k: {name: without_titles(x) for name, x in v.items()} if k in ("properties", "$defs") else without_titles(v)
+            for k, v in schema.items() if not (k == "title" and isinstance(v, str))}
+
+
 class InternalTool:
     name: ClassVar[str]
     version: ClassVar[str] = "1"
@@ -80,7 +92,7 @@ class InternalTool:
 
     def spec(self) -> ToolSpec:
         return ToolSpec(name=self.name, description=self.description,
-                        input_schema=self.input_model.model_json_schema())
+                        input_schema=without_titles(self.input_model.model_json_schema()))
 
     def cost(self, args: ToolArgs) -> tuple[str, Money] | None:
         """(catégorie budgétaire, coût maximal) d'un outil payant ; None s'il ne coûte rien."""

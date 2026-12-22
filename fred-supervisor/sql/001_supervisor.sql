@@ -51,6 +51,10 @@ CREATE TABLE IF NOT EXISTS supervisor.registry (
   hash       text NOT NULL
 );
 
+-- Table vide : son verrou met les écritures en file. Un verrou consultatif pourrait être pris par Fred, qui figerait ainsi
+-- toute action du superviseur ; celui-ci demande un droit d'écriture que Fred n'a pas.
+CREATE TABLE IF NOT EXISTS supervisor.registry_lock ();
+
 CREATE OR REPLACE FUNCTION supervisor.registry_canonical(r supervisor.registry) RETURNS jsonb
 LANGUAGE sql STABLE AS $$
   SELECT jsonb_build_object('seq', r.seq, 'ts_us', (extract(epoch FROM r.ts) * 1000000)::bigint, 'kind', r.kind,
@@ -62,7 +66,7 @@ DECLARE
   last_seq  bigint;
   last_hash text;
 BEGIN
-  PERFORM pg_advisory_xact_lock(4243);
+  LOCK TABLE supervisor.registry_lock IN EXCLUSIVE MODE;
   SELECT seq, hash INTO last_seq, last_hash FROM supervisor.registry ORDER BY seq DESC LIMIT 1;
   NEW.seq       := coalesce(last_seq, 0) + 1;
   NEW.ts        := clock_timestamp();

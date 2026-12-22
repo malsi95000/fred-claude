@@ -152,6 +152,7 @@ class Api:
                 ("/api/autonomy", self.autonomy), ("/api/learning", lambda conn, q: owner.learning_view(conn)),
                 ("/api/delegation", lambda conn, q: owner.delegation_view(conn, self.cfg)),
                 ("/api/causes", lambda conn, q: owner.causal_view(conn)),
+                ("/api/skills", lambda conn, q: owner.skills_view(conn)),
                 ("/api/worker", lambda conn, q: self.control.status()))]
         self.post_routes: list[tuple[re.Pattern[str], Callable[..., Any]]] = [
             (re.compile(p + r"$"), f) for p, f in (
@@ -169,6 +170,7 @@ class Api:
                 (f"/api/permissions/{ID}/refuse", lambda c, b, i: owner.refuse_permission(c, i, b.get("comment"))),
                 (f"/api/grants/{ID}/revoke", lambda c, b, i: owner.revoke(c, i, b.get("reason"))),
                 (f"/api/memory/{ID}/validate", lambda c, b, i: owner.validate_memory(c, i, b.get("evidence"))),
+                ("/api/skills/end", lambda c, b: owner.end_skill(c, b.get("name", ""), b.get("how", ""), b.get("reason"))),
                 ("/api/goals/add", lambda c, b: owner.add_goal(
                     c, self.cfg, b.get("title", ""), b.get("rationale") or None, b.get("check") or None,
                     b.get("artifact") or None, _int(b.get("priority"), 70))),

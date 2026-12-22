@@ -68,6 +68,7 @@ vérifiées, paliers) et une ronde de déploiement automatique (verrouillé, voi
 | 6. Modifications de Fred | `change list / show / evaluate [--run] / deploy` | Évaluation hors production, décision du propriétaire, canary et retour arrière automatique (voir ci-dessous). |
 | Phase 4 : performance | `performance [--round] [--json]` | Issues des objectifs établies par le superviseur lui-même, taux avec intervalle à 95 %, calibration des coûts, paliers d'autonomie (voir ci-dessous). |
 | Phase 4 : passerelles | `gateway serve / calls`, `egress list / allow / revoke / dismiss` | Tout appel LLM et toute sortie réseau de Fred passent par le superviseur (SV-03, SV-04, SV-09, SV-12). |
+| Phase 7 : compétences | `skill list / show / evaluate / activate / suspend / retire / restore` | Les calculs écrits par Fred sont rejugés dans un conteneur isolé ; lui ne peut pas les mettre en service (voir ci-dessous). |
 | Phase 4 : déploiement automatique | `autodeploy` | Après 10 déploiements décidés par vous, et seulement si l'isolement est vérifié (D19). |
 
 ## Quand Fred propose de se modifier
@@ -118,6 +119,42 @@ Le déploiement n'a lieu que sur votre commande : un verdict `passed`, ou `needs
    contient les différences de mémoire (AM-06).
 3. Une pause pendant le canary l'emporte : déploiement abandonné, ancienne version gardée, rien ne
    tourne (AM-10).
+
+## Phase 7 : quand Fred écrit une compétence
+
+Une compétence est un calcul pur (une entrée, une sortie). Quand ses essais ont réussi côté Fred, vous recevez un message.
+
+```powershell
+.\fred-admin.cmd skill list
+```
+
+```powershell
+.\fred-admin.cmd skill evaluate ID
+```
+
+Le superviseur ne croit pas les essais de Fred. Avec ses propres programmes (`src/fred_supervisor/container/`) :
+
+- il recalcule les empreintes et relit le code **sans l'exécuter** ; un import ou un nom interdit entraîne le rejet ;
+- il éprouve l'isolement de son conteneur : douze tentatives d'évasion. Une seule réussit, ou gVisor manque alors qu'il
+  est exigé : rien n'est exécuté et aucun verdict n'est rendu ;
+- il lance le code deux fois sur chaque cas et sur 25 entrées qu'il tire lui-même, un conteneur par entrée ; une panne du
+  conteneur, une veille du PC ou un silence isolé ne vaut pas un verdict ; deux silences sur la même entrée, si. Après trois
+  évaluations impossibles, la version est laissée de côté et `watch` vous le signale. Une évaluation peut durer dix minutes :
+  `watch` continue de surveiller la santé de Fred pendant ce temps ;
+- si Fred avait lu du contenu externe avant de l'écrire, même sans le déclarer, le verdict est au mieux `needs_review` ;
+- une compétence en service qu'il rejette lors d'une nouvelle évaluation est suspendue aussitôt.
+
+```powershell
+.\fred-admin.cmd skill activate ID
+```
+
+- `skill show ID` montre le cahier des charges, les cas et le code : lisez-les avant de mettre en service.
+- `skill suspend NOM`, `skill retire NOM` arrêtent une compétence ; `skill restore NOM` remet la version d'avant, en
+  sautant celles qui ont été suspendues ou retirées.
+- `watch` évalue seul les compétences soumises. Il ne les met en service seul qu'après 10 compétences décidées par vous et
+  si l'isolement de Fred est vérifié (même verrou que le déploiement automatique). Jamais pendant une pause, jamais une
+  compétence suspendue ou retirée.
+- Réglages : `runtime` et `runtime_flags` dans la section `[checks]` de `supervisor.toml`.
 
 ## Phase 4 : ce que le superviseur établit lui-même
 
@@ -188,8 +225,8 @@ Le déploiement n'a lieu que sur votre commande : un verdict `passed`, ou `needs
 
 Les tests utilisent des bases jetables (`fred_sup_template`, `fred_sup_test`, `fred_eval_*`,
 `fred_drill_*`) et un faux Fred minuscule pour le contrôle des processus. Le test de restauration
-lance la vraie version de Fred. 72 tests en tout. Phase 4 : `test_performance.py` (dont une vraie relance podman hors
-réseau), `test_gateway.py` (dont un cycle complet de Fred par HTTP), `test_autodeploy.py`.
+lance la vraie version de Fred. 158 tests en tout. Phase 4 : `test_performance.py` (dont une vraie relance podman hors
+réseau), `test_gateway.py` (dont un cycle complet de Fred par HTTP), `test_autodeploy.py`. Phase 7 : `test_skills.py`.
 
 ## Limites connues (à lire avant de compter dessus)
 
@@ -206,6 +243,8 @@ réseau), `test_gateway.py` (dont un cycle complet de Fred par HTTP), `test_auto
   fournisseur LLM est simulé et aucun connecteur réseau n'est branché. Tant que Fred n'est pas isolé,
   passer par la passerelle est un réglage de Fred, pas une contrainte.
 - Le déploiement automatique est verrouillé (isolement non vérifié) et la calibration n'a pas commencé.
+- L'évaluation d'une compétence demande gVisor dans la distribution `Fred-Lab` ; il n'est pas installé, et elle n'a encore
+  jamais tourné dans un vrai conteneur (les tests emploient le Python de l'ordinateur).
 - Les mesures de performance n'ont de sens qu'avec de vrais objectifs et un vrai LLM ; avec le LLM
   simulé, elles vérifient l'outil de mesure.
 - Le superviseur ne démarre pas tout seul (aucune tâche planifiée). Lancez `watch` vous-même.

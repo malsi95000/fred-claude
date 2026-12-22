@@ -49,6 +49,7 @@ def cfg(base_cfg, tmp_path):
         conn.execute("TRUNCATE " + ", ".join(f'"{t}"' for t in tables) + " CASCADE")
     bootstrap.seed(cfg, TEST_DB)
     yield cfg.with_overrides({"workspace": {"dir": str(tmp_path / "workspace")},
+                              "skills": {"parallel": 6},
                               "channels": {"outgoing_dir": str(tmp_path / "outgoing")},
                               "sandbox": {"work_dir": str(tmp_path / "sandbox")}})
 

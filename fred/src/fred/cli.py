@@ -368,6 +368,33 @@ def cmd_causes(cfg: Config, args: argparse.Namespace) -> None:
             print(f"    et {more} autre(s) expérience(s) plus ancienne(s)")
 
 
+def cmd_skills(cfg: Config, args: argparse.Namespace) -> None:
+    from . import skills
+    with _admin(cfg) as conn:
+        if args.action != "list":
+            how = {"suspend": "suspended", "retire": "retired"}[args.action]
+            _owner(owner.end_skill, conn, args.name or "", how, args.reason)
+            print(f"Compétence {args.name} {'suspendue' if how == 'suspended' else 'retirée'}.")
+            return
+        view = _owner(owner.skills_view, conn)
+    if not view["versions"]:
+        print("Aucune compétence pour l'instant.")
+    for v in view["versions"]:
+        state = "en service" if v["active"] else ENDED_FR.get(v["ended"]) or skills.STATE_FR[v["state"]]
+        print(f"{str(v['id'])[:8]} {v['name']} v{v['number']} [{state}] {skills.shown(v['description'])[:150]}\n    pour « {skills.shown(v['task'])[:60]} », {v['builds'] or 0} essai(s)"
+              + (f", dernier : {skills.BUILD_FR[v['build_status']]}" if v["build_status"] else "")
+              + (f" ; superviseur : {v['verdict']}" if v["verdict"] else "") + (f" ; {v['uses']} utilisation(s), {v['failures']} échec(s)" if v["uses"] else "")
+              + (", écrit après une lecture externe" if v["untrusted"] else ""))
+        if why := (v["end_reason"] if v["ended"] else v["build_reason"] if v["state"] in ("draft", "abandoned") else None):
+            print(f"    motif : {skills.shown(why)}")
+    if i := view["isolation"]:
+        print(f"Isolement prouvé le {i['created_at']:%Y-%m-%d %H:%M} : {skills.LEVEL_FR[i['level']]}"
+              + (f" — tentatives réussies : {', '.join(i['escaped'])}" if i["escaped"] else f", {len(i['attempts'])} tentatives d'évasion bloquées"))
+
+
+ENDED_FR = {"replaced": "remplacée", "suspended": "suspendue", "retired": "retirée"}
+
+
 def cmd_health(cfg: Config, args: argparse.Namespace) -> None:
     from .core import health
     with _admin(cfg) as conn:
@@ -552,6 +579,11 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("mandates", help="mandats confiés à des sous-agents, coûts par tâche racine").set_defaults(
         func=cmd_mandates)
     sub.add_parser("causes", help="causes recherchées, expériences et verdicts (phase 6)").set_defaults(func=cmd_causes)
+    sk = sub.add_parser("skills", help="compétences écrites par Fred (phase 7) : list, suspend NOM, retire NOM")
+    sk.add_argument("action", nargs="?", choices=["list", "suspend", "retire"], default="list")
+    sk.add_argument("name", nargs="?")
+    sk.add_argument("--reason")
+    sk.set_defaults(func=cmd_skills)
     ev = sub.add_parser("eval", help="mesures de la phase 4 : memory (mêmes cas avec et sans mémoire)")
     ev.add_argument("what", choices=["memory"])
     ev.add_argument("--keep", action="store_true", help="garder les deux bases jetables pour les examiner")

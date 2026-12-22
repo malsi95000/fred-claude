@@ -23,6 +23,10 @@ def main() -> None:
     limit = int(ctl["memory_bytes"])
     resource.setrlimit(resource.RLIMIT_AS, (limit, limit))      # ne peut plus être relevé ensuite
     os.chdir(ctl["cwd"])
+    if ctl.get("sealed"):                                      # compétences (phase 7) : un refus arrête tout ici
+        import seal
+        seal.close()
+    os.write(1, b"fred-start\n")                               # tube de podman, fermé ci-dessous : témoin ineffaçable
     for fd, name in ((1, "stdout.txt"), (2, "stderr.txt")):
         target = os.open(os.path.join(OUT, name), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         os.dup2(target, fd)

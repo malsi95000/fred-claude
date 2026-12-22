@@ -39,6 +39,7 @@ class SandboxResult:
 class SandboxRunner(Protocol):
     name: str
     image: str
+    runtime: str                      # programme qui isole le conteneur ("" : celui de podman, noyau partagé)
 
     def available(self) -> tuple[bool, str]: ...
 
@@ -64,6 +65,7 @@ def _read(path: Path, limit: int) -> str:
 class DisabledRunner:
     name = "disabled"
     image = "aucune"
+    runtime = ""
 
     def __init__(self, reason: str = "sandbox désactivée dans config/fred.toml [sandbox] runner"):
         self.reason = reason
@@ -82,7 +84,8 @@ class ScriptedRunner:
     image = "test-image@sha256:0"
 
     def __init__(self, handler: Callable[[list[str], Path, str], SandboxResult] | None = None,
-                 up: bool = True):
+                 up: bool = True, runtime: str = ""):
+        self.runtime = runtime
         self.handler = handler or (lambda argv, ws, cwd: SandboxResult(0, False, 5, stdout="ok\n"))
         self.up = up
         self.calls: list[list[str]] = []
@@ -98,17 +101,26 @@ class ScriptedRunner:
 
 
 class PodmanWslRunner:
+    """`strict` : pour les compétences (phase 7). L'espace de travail y est en lecture seule, seuls deux fichiers de
+    taille bornée sont inscriptibles, aucun processus ne peut être créé (seal.py), et le conteneur tourne dans gVisor quand
+    [skills] runtime le désigne : le code ne parle plus au noyau Linux de la distribution."""
+
     name = "podman_wsl"
 
-    def __init__(self, cfg: Config):
-        s = cfg.section("sandbox")
+    def __init__(self, cfg: Config, strict: bool = False):
+        s, own = cfg.section("sandbox"), cfg.section("skills") if strict else {}
+        self.strict = strict
+        self.runtime = str(own.get("runtime", ""))
+        # valeurs sans « -- » devant : podman l'ajoute (podman(1), --runtime-flag)
+        self.runtime_args = ([f"--runtime={self.runtime}", *(f"--runtime-flag={f}" for f in own.get("runtime_flags", []))]
+                             if self.runtime else [])
         self.distro = s.get("distro", "Fred-Lab")
         self.image = s["image"]
         self.memory = int(s.get("memory_mb", 512)) * 1024 * 1024
         self.cpu = int(s.get("cpu_seconds", 60))
         self.nproc = int(s.get("max_processes", 256))
         self.fsize = int(s.get("max_file_mb", 20)) * 1024 * 1024
-        self.max_chars = int(s.get("max_output_chars", 20000))
+        self.max_chars = int(own.get("max_output_chars", s.get("max_output_chars", 20000)))
         work = Path(s.get("work_dir", "var/sandbox"))
         self.work_dir = work if work.is_absolute() else HOME / work
         self._available: tuple[float, tuple[bool, str]] | None = None
@@ -126,6 +138,8 @@ class PodmanWslRunner:
             proc = self._wsl(["podman", "--log-level=error", "image", "exists", self.image], timeout=90)
             state = (True, "ok") if proc.returncode == 0 else (
                 False, f"image {self.image} absente de {self.distro} (podman pull)")
+            if state[0] and self.runtime and self._wsl(["test", "-x", self.runtime], timeout=90).returncode != 0:
+                state = (False, f"{self.runtime} absent de {self.distro} : isolation renforcée impossible")
         except FileNotFoundError:
             state = (False, "wsl.exe introuvable")
         except subprocess.TimeoutExpired:
@@ -140,27 +154,33 @@ class PodmanWslRunner:
         ctl.mkdir(parents=True)
         out.mkdir()
         workdir = str(PurePosixPath("/work") / cwd) if cwd not in ("", ".") else "/work"
-        (ctl / "run.json").write_text(json.dumps({"argv": argv, "cwd": workdir, "memory_bytes": self.memory}),
+        (ctl / "run.json").write_text(json.dumps({"argv": argv, "cwd": workdir, "memory_bytes": self.memory, "sealed": self.strict}),
                                       encoding="utf-8")
         name = f"fred-sbx-{run_id}"
-        cmd = ["podman", "--cgroup-manager=cgroupfs", "--log-level=error", "run", "--rm", "--name", name,
-               "--network=none", "--read-only", "--cap-drop=all", "--security-opt=no-new-privileges",
+        outputs = [f"{to_wsl(out)}:/fred-out:rw"]
+        if self.strict:                                # un dossier inscriptible permettrait de remplir le disque ou la mémoire :
+            # sans --read-only-tmpfs=false, podman ouvre aussi /run, /var/tmp et /dev/shm, sans taille limite
+            for f in ("stdout.txt", "stderr.txt"):
+                (out / f).touch()
+            outputs = [f"{to_wsl(out / f)}:/fred-out/{f}:rw" for f in ("stdout.txt", "stderr.txt")]
+        cmd = ["podman", "--cgroup-manager=cgroupfs", "--log-level=error", *self.runtime_args, "run", "--rm", "--name", name,
+               "--network=none", "--read-only", *(["--read-only-tmpfs=false"] if self.strict else []), "--cap-drop=all", "--security-opt=no-new-privileges",
                "--userns=keep-id", "--pull=never",
                "--ulimit", f"cpu={self.cpu}:{self.cpu}", "--ulimit", f"nproc={self.nproc}:{self.nproc}",
                "--ulimit", f"fsize={self.fsize}:{self.fsize}", "--ulimit", "nofile=256:256",
                "--ulimit", f"data={self.memory}:{self.memory}",
                "--tmpfs", "/tmp:rw,size=64m,mode=1777", "--timeout", str(int(timeout_s)),
-               "-v", f"{to_wsl(workspace)}:/work:rw", "-v", f"{to_wsl(ctl)}:/fred-ctl:ro",
-               "-v", f"{to_wsl(out)}:/fred-out:rw", "-v", f"{to_wsl(ENTRY_DIR)}:/fred-entry:ro",
+               "-v", f"{to_wsl(workspace)}:/work:{'ro' if self.strict else 'rw'}", "-v", f"{to_wsl(ctl)}:/fred-ctl:ro",
+               *(x for o in outputs for x in ("-v", o)), "-v", f"{to_wsl(ENTRY_DIR)}:/fred-entry:ro",
                "-w", "/work", self.image, "python", "/fred-entry/entry.py"]
         t0 = time.monotonic()
-        timed_out, code, podman_err = False, None, ""
+        timed_out, code, podman_err, said = False, None, "", b""
         try:
             proc = self._wsl(cmd, timeout=timeout_s + 90)
-            code = proc.returncode
+            code, said = proc.returncode, proc.stdout
             podman_err = proc.stderr.decode("utf-8", errors="replace")
-        except subprocess.TimeoutExpired:
-            timed_out = True
+        except subprocess.TimeoutExpired as exc:
+            timed_out, said = True, exc.stdout or b""
             try:
                 self._wsl(["podman", "--log-level=error", "rm", "-f", name], timeout=60)
             except subprocess.TimeoutExpired:
@@ -171,7 +191,8 @@ class PodmanWslRunner:
         duration = int((time.monotonic() - t0) * 1000)
         stdout = _read(out / "stdout.txt", self.max_chars)
         stderr = _read(out / "stderr.txt", self.max_chars)
-        started = (out / "stdout.txt").exists()
+        # le programme peut effacer ou vider ses fichiers, pas ce que entry.py a écrit dans le tube avant lui
+        started = b"fred-start" in said or (not self.strict and (out / "stdout.txt").exists())
         shutil.rmtree(base, ignore_errors=True)
         # panne de la sandbox, quel que soit le temps passé : le programme n'a jamais démarré, ou WSL s'est arrêtée avant lui
         # (un programme Linux rend un code de 0 à 255 ; un autre vient de wsl.exe)
@@ -185,10 +206,10 @@ class PodmanWslRunner:
         return SandboxResult(None if timed_out else code, timed_out, duration, stdout, stderr)
 
 
-def from_config(cfg: Config) -> SandboxRunner:
+def from_config(cfg: Config, strict: bool = False) -> SandboxRunner:
     runner = cfg.section("sandbox").get("runner", "disabled")
     if runner == "podman_wsl" and os.name == "nt":
-        return PodmanWslRunner(cfg)
+        return PodmanWslRunner(cfg, strict)
     if runner == "podman_wsl":
         return DisabledRunner("podman_wsl n'est prévu que sous Windows avec WSL")
     return DisabledRunner()
