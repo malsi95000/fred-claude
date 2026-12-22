@@ -16,7 +16,7 @@ from uuid import UUID, uuid4
 import psycopg
 
 from .. import journal, learning
-from ..contracts import (ActorContext, CycleOutcome, LLMRequest, LLMResponse, ModelChoice, Money, ProgressEvidence,
+from ..contracts import (ActorContext, CycleOutcome, LLMRequest, LLMResponse, Mandate, ModelChoice, Money, ProgressEvidence,
                          ReservationKind)
 from ..db import db_now, jsonb
 from ..economics import balance, stages
@@ -28,6 +28,7 @@ from ..memory import recall as memory_recall
 from . import approvals, continuity, criteria, executions, first_start, guards, scheduler, tasks, verification
 from .context import prefix_hash
 
+HELD_RETRY = timedelta(minutes=5)       # un mandat actif retient l'enveloppe de son cycle parent, exposée en plein
 execute = executions.execute            # compatibilité : l'exécution d'un outil vit dans core/executions.py
 
 
@@ -46,6 +47,8 @@ class Cycle:
     summary: str | None = None
     memory_text: str = ""
     down_models: set[str] = field(default_factory=set)   # modèles en panne pendant ce cycle
+    answered: bool = False                               # le modèle a répondu : il a vu ce qui lui était remis
+    stage_bound: bool = False                            # enveloppe réduite au reste de la tranche de l'objectif
 
 
 def runtime_mode(conn: psycopg.Connection) -> str:
@@ -152,6 +155,7 @@ def _log_call(rt: Any, cycle: Cycle, actor: ActorContext, request: LLMRequest, r
 def _loop(rt: Any, cycle: Cycle, actor: ActorContext, started: float) -> None:
     conn, cfg, task = rt.conn, rt.cfg, cycle.task
     lim = cfg.limits
+    mandate = rt.env.mandate
     max_calls = int(lim.get("max_llm_calls_per_cycle", 6))
     max_tools = int(lim.get("max_tool_calls_per_cycle", 12))
     max_secs = float(lim.get("max_cycle_seconds", 300))
@@ -164,7 +168,7 @@ def _loop(rt: Any, cycle: Cycle, actor: ActorContext, started: float) -> None:
         choice = escalation(rt, cycle, choice, "rejet par le vérificateur") or choice
     while True:
         model, llm = cfg.model(choice.model_key), rt.client(choice.model_key)
-        if cycle.llm_calls >= max_calls:
+        if cycle.llm_calls >= max_calls or (mandate is not None and rt.delegation.calls_left(mandate) == 0):
             cycle.stop = "limit:max_llm_calls"
             break
         if time.monotonic() - started > max_secs:
@@ -173,13 +177,16 @@ def _loop(rt: Any, cycle: Cycle, actor: ActorContext, started: float) -> None:
         if runtime_mode(conn) != "running":
             cycle.stop = "paused"
             break
+        if mandate is not None and rt.delegation.expired(mandate):
+            cycle.stop = "limit:deadline"
+            break
         if tripped(conn):
             cycle.stop = "safety_trip"
             break
         if rt.lease_lost.is_set():
             raise LeaseLost("bail perdu")
         draft = rt.context.build(conn, task, cycle.conversation, choice, actor,
-                                 memory=cycle.memory_text)                                  # 1-2
+                                 memory=cycle.memory_text, mandate=mandate)                                  # 1-2
         gateway = bool(getattr(llm, "reserves_itself", False))  # passerelle du superviseur : elle réserve et engage
         reservation: Any = None
         ceiling = llm.max_cost(draft, choice)                                           # majorant
@@ -191,8 +198,9 @@ def _loop(rt: Any, cycle: Cycle, actor: ActorContext, started: float) -> None:
             except BudgetExceeded as exc:
                 cycle.stop = f"budget_stop:{exc}"
                 break
-        request = rt.context.finalize(draft, snap.render(snap.compute(conn, cfg, task,
-                                                                      envelope_id=cycle.envelope_id)))  # 4
+        footer = (rt.delegation.footer(mandate, cycle.envelope_id) if mandate is not None else
+                  snap.render(snap.compute(conn, cfg, task, envelope_id=cycle.envelope_id)))
+        request = rt.context.finalize(draft, footer)                                    # 4
         if not gateway and llm.max_cost(request, choice).micros > ceiling.micros:       # 5 : échec fermé
             rt.budget.release(conn, reservation)
             cycle.stop = "error:requête plus grosse que sa réservation"
@@ -216,6 +224,7 @@ def _loop(rt: Any, cycle: Cycle, actor: ActorContext, started: float) -> None:
             status, error = "error", str(exc)
         if response is not None and response.stop_reason == "refusal":
             status = "refusal"
+        cycle.answered |= status not in ("error", "timeout")   # refus ou réponse invalide : il a lu le contexte
         latency = int((time.monotonic() - t0) * 1000)
         if gateway:                                            # coût mesuré et engagé hors de Fred
             charge = getattr(llm, "last_charge", None) or {}
@@ -303,45 +312,73 @@ def _outcome(rt: Any, cycle: Cycle) -> CycleOutcome:
 
 def _settle_and_close(rt: Any, cycle: Cycle) -> int:
     """Clôt l'enveloppe ; une réservation restée ouverte (erreur du noyau) est engagée au montant réservé."""
-    conn = rt.conn
-    for leaf in conn.execute(
-            """SELECT r.reservation_id, r.amount_micros, r.currency FROM spend_ledger r
-               WHERE r.parent_reservation_id = %s AND r.entry_type = 'reserve'
-                 AND NOT EXISTS (SELECT 1 FROM spend_ledger o WHERE o.reservation_id = r.reservation_id
-                                 AND o.entry_type IN ('commit', 'release'))""", (cycle.envelope_id,)).fetchall():
-        rt.budget.commit(conn, leaf["reservation_id"], Money(micros=leaf["amount_micros"], currency=leaf["currency"]),
-                         reason="engagé au montant réservé (cycle interrompu)")
-    return rt.budget.close(conn, cycle.envelope_id)
+    return tasks.settle_envelope(rt.conn, rt.budget, cycle.envelope_id, "engagé au montant réservé (cycle interrompu)")
 
 
 def run_cycle(rt: Any, task: dict[str, Any]) -> CycleOutcome | None:
     """Exécute un cycle de la tâche réclamée ; renvoie None si le scheduler l'a reportée."""
+    if task["kind"] != "mandate":
+        return _run_cycle(rt, task, None)
+    mandate = rt.delegation.for_task(task["id"])
+    if mandate is None:                                 # jamais créé par mandate_create : rien à exécuter
+        tasks.finish(rt.conn, task["id"], rt.worker_id, "failed", last_error="tâche de mandat sans mandat actif")
+        return None
+    with journal.mandate_scope(mandate.id, mandate.depth):
+        return _run_cycle(rt, task, mandate)
+
+
+def _run_cycle(rt: Any, task: dict[str, Any], mandate: Mandate | None) -> CycleOutcome | None:
     conn, cfg = rt.conn, rt.cfg
     verdict = scheduler.may_open_cycle(conn, cfg, task)
     if not verdict.may_open:
         run_after = verdict.run_after or db_now(conn) + timedelta(minutes=10)
+        if rt.delegation.holding():                     # dépense du jour surestimée tant qu'un mandat est actif
+            run_after = min(run_after, db_now(conn) + HELD_RETRY)
         tasks.requeue_after_cycle(conn, task["id"], rt.worker_id, run_after, task["stagnant_cycles"],
                                   task["needs_review"], cycle_ran=False)
         journal.emit(conn, "cycle_deferred", {"reason": verdict.reason, "run_after": run_after}, **_ids(task))
         return None
     actor = ActorContext(trace_id=uuid4(), task_id=task["id"], root_task_id=task["root_id"], depth=task["depth"])
+    if mandate is not None:
+        actor.mandate_id, actor.capabilities = mandate.id, mandate.capabilities
+        actor.tainted = rt.delegation.tainted(mandate)            # vaut pour tout le mandat, pas pour un seul cycle
     per_cycle = int(snap.limits(conn).get("llm_api", {}).get("per_cycle_eur_micros") or 0)
     amount = per_cycle
+    if mandate is not None:
+        amount = min(per_cycle, rt.delegation.remaining(mandate))
+        if amount < stages.min_remaining(cfg):
+            rt.delegation.give_up(mandate)
+            return CycleOutcome.BUDGET_STOP
+    stage_bound = False
     if task["kind"] == "step" and task.get("goal_id"):  # tranche contraignante (§6.10) : l'enveloppe tient dans le reste
         st = stages.current(conn, task["goal_id"])
         if st is not None:
             if st["remaining"] < stages.min_remaining(cfg):
                 now = db_now(conn)
                 stages.block_if_exhausted(conn, cfg, task["goal_id"], now)
+                if stages.held_by_mandates(conn, task["goal_id"]):     # le reste sera connu à la fin des mandats
+                    now += HELD_RETRY
                 tasks.requeue_after_cycle(conn, task["id"], rt.worker_id, now, task["stagnant_cycles"],
                                           task["needs_review"], cycle_ran=False)
                 journal.emit(conn, "cycle_deferred", {"reason": "stage_exhausted"}, **_ids(task))
                 return None
-            amount = min(per_cycle, st["remaining"])
+            amount, stage_bound = min(per_cycle, st["remaining"]), st["remaining"] < per_cycle
     try:
-        envelope = rt.budget.reserve(conn, "llm_api", Money(micros=amount, currency="EUR"),
-                                     ReservationKind.CYCLE_ENVELOPE, task["id"], reason="enveloppe de cycle")
+        with conn.transaction():                        # ensemble : une enveloppe sans cycle ne serait jamais soldée
+            envelope = rt.budget.reserve(conn, "llm_api", Money(micros=amount, currency="EUR"),
+                                         ReservationKind.CYCLE_ENVELOPE, task["id"], reason="enveloppe de cycle",
+                                         parent_reservation_id=mandate.budget_reservation_id if mandate else None)
+            cycle_id = conn.execute(
+                "INSERT INTO cycles (task_id, budget_reservation_id, tainted) VALUES (%s, %s, %s) RETURNING id",
+                (task["id"], envelope, actor.tainted)).fetchone()["id"]
     except BudgetExceeded as exc:                       # plafond atteint : basse consommation, alerte, aucun appel
+        if rt.delegation.holding():                     # peut-être l'enveloppe d'un mandat actif : à revoir à sa fin
+            retry = db_now(conn) + HELD_RETRY
+            tasks.requeue_after_cycle(conn, task["id"], rt.worker_id, retry, task["stagnant_cycles"],
+                                      task["needs_review"], cycle_ran=False)
+            journal.emit(conn, "cycle_deferred", {"reason": f"enveloppe retenue par un mandat : {exc}",
+                                                  "run_after": retry}, **_ids(task, actor))
+            return None
         retry = _budget_retry_at(conn, str(exc))
         with conn.transaction():
             conn.execute("INSERT INTO outbox (kind, body, ref_id) VALUES ('alert', %s, %s)",
@@ -350,10 +387,8 @@ def run_cycle(rt: Any, task: dict[str, Any]) -> CycleOutcome | None:
         tasks.requeue_after_cycle(conn, task["id"], rt.worker_id, retry, task["stagnant_cycles"],
                                   task["needs_review"], cycle_ran=False)
         return CycleOutcome.BUDGET_STOP
-    cycle_id = conn.execute("INSERT INTO cycles (task_id, budget_reservation_id) VALUES (%s, %s) RETURNING id",
-                            (task["id"], envelope)).fetchone()["id"]
-    cycle = Cycle(id=cycle_id, envelope_id=envelope, task=task)
-    rt.env.begin(cycle_id, task)
+    cycle = Cycle(id=cycle_id, envelope_id=envelope, task=task, stage_bound=stage_bound)
+    rt.env.begin(cycle_id, task, mandate)
     journal.emit(conn, "cycle_opened", {"cycle_id": cycle_id, "kind": task["kind"]}, **_ids(task, actor))
     try:
         if task["kind"] == "step":                      # décisions du propriétaire sur les actions de la tâche
@@ -361,40 +396,76 @@ def run_cycle(rt: Any, task: dict[str, Any]) -> CycleOutcome | None:
             if notes:
                 cycle.conversation.append({"role": "user", "content": "[noyau] Décisions du propriétaire : "
                                                                       + " ".join(notes)})
+            texts, rt.env.delivered = rt.delegation.deliver(task, actor)               # résultats des mandats (phase 5)
+            cycle.conversation += [{"role": "user", "content": t} for t in texts]
         cycle.memory_text = _recall_text(rt, task, actor)
         _loop(rt, cycle, actor, time.monotonic())
-        if task["kind"] == "step" and not cycle.stop:
-            cycle.evidence += criteria.check(conn, cfg, task, cycle.id)          # critères vérifiables (§6.8)
-            if rt.env.complete_ok and verification.required(conn, task):        # vérification indépendante
-                verdict = verification.run(rt, cycle, actor)
-                conn.execute("UPDATE tasks SET payload = payload || %s WHERE id = %s",
-                             (jsonb({"verification": {"passed": verdict.passed, "reason": verdict.reason[:1000]}}),
-                              task["id"]))
-                if not verdict.passed:
-                    rt.env.complete_ok = False
-                    cycle.summary = f"Clôture refusée par la vérification indépendante : {verdict.reason}"[:1000]
-                    rt.env.finish_summary = cycle.summary
+        if cycle.answered:
+            rt.delegation.mark_delivered(rt.env.delivered, actor)
+        if task["kind"] == "step":
+            if not cycle.stop or cycle.stop.startswith("limit:"):
+                cycle.evidence += criteria.check(conn, cfg, task, cycle.id)      # critères vérifiables (§6.8)
+            _verify_completion(rt, cycle, actor)
     except LeaseLost:
         cycle.stop = "lease_lost"
     except Exception as exc:  # noqa: BLE001 - un cycle n'est jamais laissé ouvert
         cycle.stop = f"error:noyau:{type(exc).__name__}: {str(exc)[:300]}"
-    cost = _settle_and_close(rt, cycle)
+        rt.env.complete_ok = False                      # rien ne se clôt sur une erreur du noyau
     outcome = _outcome(rt, cycle)
     summary = rt.env.finish_summary or cycle.summary or ""
     if cycle.stop:
         summary = f"[{cycle.stop}] {summary}".strip()
-    conn.execute(
-        """UPDATE cycles SET ended_at = now(), outcome = %s, llm_calls = %s, tool_calls = %s, escalations = %s,
-                             cost_eur_micros = %s, summary = %s WHERE id = %s""",
-        (outcome.value, cycle.llm_calls, cycle.tool_calls, cycle.escalations, cost, summary[:2000], cycle_id))
+    with conn.transaction():
+        if not tasks.lock_open_cycle(conn, cycle_id):   # bail expiré : un autre worker l'a déjà soldé
+            raise LeaseLost("cycle déjà clos par la reprise d'un autre worker")
+        cost = _settle_and_close(rt, cycle)
+        conn.execute(
+            """UPDATE cycles SET ended_at = now(), outcome = %s, llm_calls = %s, tool_calls = %s, escalations = %s,
+                                 cost_eur_micros = %s, summary = %s WHERE id = %s""",
+            (outcome.value, cycle.llm_calls, cycle.tool_calls, cycle.escalations, cost,
+             summary[:2000].replace("\x00", "\ufffd"), cycle_id))
     journal.emit(conn, "cycle_closed", {"cycle_id": cycle_id, "outcome": outcome.value, "stop": cycle.stop,
                                         "cost_eur_micros": cost, "evidence": len(cycle.evidence)},
                  **_ids(task, actor))
     if cycle.stop == "lease_lost":                      # un worker sans bail ne conclut rien
         return outcome
-    _conclude(rt, task, cycle, outcome)
-    learning.resolve_and_promote(conn)                  # issues des procédures appliquées (§8.4, phase 4)
+    if mandate is not None:
+        rt.delegation.conclude(mandate, task, cycle, outcome, rt.env)
+    else:
+        _conclude(rt, task, cycle, outcome)
+    with journal.outside_mandate():                     # ni l'un ni l'autre ne concerne le seul mandat
+        rt.delegation.watch_root(task["root_id"])       # coût cumulé de la tâche racine et de ses mandats (§3.7)
+        learning.resolve_and_promote(conn)              # issues des procédures appliquées (§8.4, phase 4)
     return outcome
+
+
+def _verify_completion(rt: Any, cycle: Cycle, actor: ActorContext) -> None:
+    """Vérification indépendante avant clôture. Refus par défaut : un cycle arrêté par une limite est vérifié comme
+    les autres ; si la vérification ne peut pas avoir lieu, la tâche reste ouverte et redemandera sa clôture."""
+    conn, env, task = rt.conn, rt.env, cycle.task
+    if env.complete_ok and approvals.has_pending(conn, task["id"]):       # demandée après la clôture : elle l'emporte
+        env.complete_ok = False
+    if not env.complete_ok or not verification.required(conn, task):
+        return
+    env.complete_ok = False
+    blocked = cycle.stop if cycle.stop and not cycle.stop.startswith("limit:") else None
+    if runtime_mode(conn) != "running" or tripped(conn):
+        blocked = blocked or "Fred est en pause ou un disjoncteur est ouvert"
+    if blocked:
+        cycle.summary = f"Clôture reportée : vérification indépendante impossible ({blocked})"[:1000]
+    else:
+        verdict = verification.run(rt, cycle, actor)
+        if not verdict.given:                           # panne ou budget : ce n'est pas un rejet, rien à escalader
+            cycle.summary = f"Clôture reportée : {verdict.reason}"[:1000]
+            env.finish_summary = cycle.summary
+            return
+        conn.execute("UPDATE tasks SET payload = payload || %s WHERE id = %s",
+                     (jsonb({"verification": {"passed": verdict.passed, "reason": verdict.reason[:1000]}}), task["id"]))
+        env.complete_ok = verdict.passed
+        if verdict.passed:
+            return
+        cycle.summary = f"Clôture refusée par la vérification indépendante : {verdict.reason}"[:1000]
+    env.finish_summary = cycle.summary
 
 
 def _recall_text(rt: Any, task: dict[str, Any], actor: ActorContext) -> str:
@@ -403,13 +474,17 @@ def _recall_text(rt: Any, task: dict[str, Any], actor: ActorContext) -> str:
     if not rt.cfg.section("memory").get("recall_enabled", True):       # bras « sans mémoire » de la mesure
         return ""
     parts = [task.get("title") or "", str((task.get("payload") or {}).get("instructions") or "")]
-    if task.get("goal_id"):
+    if task.get("goal_id") and rt.env.mandate is None:
         g = conn.execute("SELECT title FROM goals WHERE id = %s", (task["goal_id"],)).fetchone()
         parts.append(g["title"] if g else "")
     query = " ".join(p for p in parts if p)[:1000]
     if not query.strip():
         return ""
-    res = memory_recall.recall(conn, rt.cfg, query, profile=task.get("profile") or "planning", actor=actor)
+    # souvenirs d'origine externe : jamais d'office (recall_memory les donne et contamine le cycle), sauf mandat
+    scope = {"include_external": False, **memory_recall.mandate_filter(rt.env.mandate, task)}
+    res = memory_recall.recall(conn, rt.cfg, query, profile=task.get("profile") or "planning", actor=actor, **scope)
+    if any(i.provenance == "external" for i in res.items):
+        executions.contaminate(conn, actor)
     if res.items:
         journal.emit(conn, "memory_recalled", {"query": query[:200], "refs": res.refs[:20], "tokens": res.tokens},
                      **_ids(task, actor))
@@ -496,6 +571,12 @@ def _conclude(rt: Any, task: dict[str, Any], cycle: Cycle, outcome: CycleOutcome
         experiences.build(conn, task["id"])
         stages.block_if_exhausted(conn, cfg, task.get("goal_id"), now)
         return
+    if (outcome == CycleOutcome.BUDGET_STOP and cycle.stage_bound and cycle.llm_calls == 0
+            and "dépassée" in (cycle.stop or "")        # enveloppe trop petite, et non un autre refus de la base
+            and stages.block_if_exhausted(conn, cfg, task.get("goal_id"), now, unusable=True)):
+        tasks.requeue_after_cycle(conn, task["id"], rt.worker_id, now, task["stagnant_cycles"], task["needs_review"],
+                                  cycle_ran=True)        # reste de tranche inférieur à un seul appel : à réévaluer
+        return
     if approvals.has_pending(conn, task["id"]):         # la tâche attend le propriétaire ; les autres avancent
         with conn.transaction():
             if not tasks.park_waiting_approval(conn, task["id"], rt.worker_id):
@@ -503,11 +584,19 @@ def _conclude(rt: Any, task: dict[str, Any], cycle: Cycle, outcome: CycleOutcome
             journal.emit(conn, "task_waiting_approval", {}, **_ids(task))
         stages.block_if_exhausted(conn, cfg, task.get("goal_id"), now)
         return
+    waiting = rt.delegation.awaited(task["id"], env.delivered)
+    if waiting and not cycle.evidence and outcome in (CycleOutcome.REST, CycleOutcome.BUDGET_STOP):
+        outcome = CycleOutcome.NO_PROGRESS              # ni repos ni report : la tâche repart dès la fin du mandat
     nxt = scheduler.next_after_cycle(cfg, task, outcome, env.rest_minutes, now, budget_retry)
+    if waiting:                                         # reprise dès la fin des mandats ; stagnation et revue comptent
+        nxt.run_after = now
     with conn.transaction():
         tasks.requeue_after_cycle(conn, task["id"], rt.worker_id, nxt.run_after, nxt.stagnant_cycles,
                                   nxt.needs_review, cycle_ran=True)
         if nxt.needs_review:
             tasks.schedule_open_review(conn, now, advance_only=True)
+        if waiting:                                     # journal en dernier : même ordre de verrous partout
+            journal.emit(conn, "task_waiting_mandates", {"mandates": waiting}, **_ids(task))
+        if nxt.needs_review:
             journal.emit(conn, "task_needs_review", {"reason": nxt.reason}, **_ids(task))
     stages.block_if_exhausted(conn, cfg, task.get("goal_id"), now)

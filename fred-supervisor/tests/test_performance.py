@@ -226,6 +226,28 @@ def test_domain_stats_report_interval_calibration_and_provenance(conn, sw):
     assert g
 
 
+@pytest.mark.parametrize("closed", [True, False])
+def test_the_cost_of_a_goal_counts_each_expense_once(conn, sw, closed):
+    """Mandat compris : appel, enveloppe du cycle du sous-agent, enveloppe du mandat, enveloppe du cycle parent.
+    Un mandat encore actif garde les enveloppes ouvertes : l'appel déjà payé compte quand même."""
+    g = goal(conn, [{"type": "artifact_exists", "path": "r.md"}], stage_eur=1.0)
+    t = task_of(conn, g)
+    perf.snapshot(conn)
+    parent, chain = None, []
+    for kind, amount in (("cycle_envelope", 90_000), ("mandate_envelope", 60_000), ("cycle_envelope", 50_000),
+                         ("call", 20_000)):
+        parent = conn.execute("SELECT budget_reserve('llm_api', %s, 'EUR', %s, %s, %s, 'test') AS r",
+                              (amount, kind, parent, t)).fetchone()["r"]
+        chain.append(parent)
+    conn.execute("SELECT budget_commit(%s, 15000, 'EUR', NULL, 'appel')", (chain[-1],))
+    for envelope in reversed(chain[:-1]) if closed else ():
+        conn.execute("SELECT budget_close(%s)", (envelope,))
+    conn.execute("UPDATE goals SET status = 'abandoned' WHERE id = %s", (g,))
+    perf.verify(conn, sw)
+    row = conn.execute("SELECT * FROM supervisor.goal_outcomes WHERE goal_id = %s", (g,)).fetchone()
+    assert row["cost_eur_micros"] == 15_000
+
+
 def test_podman_rerun_is_offline_and_works_on_a_copy(tmp_path, base_settings):
     runner = perf.PodmanCheckRunner(base_settings.check_distro, base_settings.check_image, timeout_s=60)
     up, why = runner.available()

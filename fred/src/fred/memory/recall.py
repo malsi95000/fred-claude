@@ -52,11 +52,12 @@ LIMIT 200
 """
 
 EXPERIENCE_SQL = QUERY_CTE + """
-SELECT e.id, e.summary, e.expected, e.observed, e.outcome,
+SELECT e.id, e.summary, e.expected, e.observed, e.outcome, e.untrusted,
        extract(epoch FROM now() - e.created_at) / 86400.0 AS age_days,
        CASE WHEN q.tsq IS NULL THEN 0 ELSE ts_rank_cd(e.tsv, q.tsq, 32) END AS rank
 FROM experiences e CROSS JOIN q
-WHERE (%(goals)s::uuid[] IS NULL OR e.goal_id IS NULL OR e.goal_id = ANY(%(goals)s::uuid[]))
+WHERE (%(ext)s OR NOT e.untrusted)
+  AND (%(goals)s::uuid[] IS NULL OR e.goal_id IS NULL OR e.goal_id = ANY(%(goals)s::uuid[]))
   AND (q.tsq IS NULL OR e.tsv @@ q.tsq)
 ORDER BY rank DESC, e.created_at DESC
 LIMIT 50
@@ -67,6 +68,8 @@ SELECT m.id, m.kind, m.status, m.content, m.provenance, m.source_refs, m.importa
        extract(epoch FROM now() - m.created_at) / 86400.0 AS age_days, 0.0 AS rank
 FROM memory_records m
 WHERE m.status IN ('candidate', 'validated') AND (m.valid_to IS NULL OR m.valid_to > now())
+  AND (%(ext)s OR m.provenance = 'fred')
+  AND (NOT %(strict)s OR (m.kind = ANY(%(kinds)s) AND (m.goal_id IS NULL OR m.goal_id = ANY(%(goals)s::uuid[]))))
   AND (m.id = ANY(%(ids)s::uuid[]) OR m.contradicts && %(ids)s::uuid[])
 """
 
@@ -145,16 +148,28 @@ def _memory_item(row: dict[str, Any], score: float) -> Recalled:
                     score=score)
 
 
+def mandate_filter(mandate: Any, task: dict[str, Any]) -> dict[str, Any]:
+    """Périmètre de mémoire d'un sous-agent (`memory_scope`) ; rien pour une tâche ordinaire."""
+    if mandate is None:
+        return {}
+    scope = mandate.memory_scope
+    goals = list(scope.goal_ids) or ([task["goal_id"]] if task.get("goal_id") else [])
+    return {"goal_ids": goals, "allowed_kinds": [k.value for k in scope.kinds],
+            "include_external": scope.include_external, "strict": True}
+
+
 def recall(conn: psycopg.Connection, cfg: Config, query: str, *, profile: str = "planning",
            actor: ActorContext | None = None, goal_ids: list[UUID] | None = None,
            kinds: list[str] | None = None, include_external: bool = True,
-           token_budget: int | None = None) -> RecallResult:
+           token_budget: int | None = None, allowed_kinds: list[str] | None = None,
+           strict: bool = False) -> RecallResult:
     weights, default_budget = profile_settings(cfg, profile)
     budget = min(token_budget, default_budget * 2) if token_budget else default_budget
-    wanted = [k for k in (kinds or ALL_KINDS) if weights.get(k, 0) > 0]
+    wanted = [k for k in (kinds or ALL_KINDS) if weights.get(k, 0) > 0
+              and (allowed_kinds is None or k in allowed_kinds)]
     half_life = float(cfg.section("memory").get("recency_half_life_days", 30))
     params = {"q": query or "", "kinds": [k for k in wanted if k != "experience"], "ext": include_external,
-              "goals": [str(g) for g in goal_ids] if goal_ids else None}
+              "goals": [str(g) for g in goal_ids] if goal_ids or strict else None, "strict": strict}
     with conn.transaction():
         if actor is not None:                       # contexte déclaré : RLS des souvenirs de sous-agents (§5.7)
             set_actor(conn, actor.root_task_id, actor.depth)
@@ -169,7 +184,7 @@ def recall(conn: psycopg.Connection, cfg: Config, query: str, *, profile: str = 
         contra = {f"memory:{r['id']}": [f"memory:{c}" for c in (r["contradicts"] or [])] for r in mem_rows}
         # partenaires de contradiction : présentés avec l'élément, même hors de la requête
         ids = [str(r["id"]) for r in mem_rows] + [str(c) for r in mem_rows for c in (r["contradicts"] or [])]
-        partners = conn.execute(PARTNERS_SQL, {"ids": ids}).fetchall() if ids else []
+        partners = conn.execute(PARTNERS_SQL, {**params, "ids": ids}).fetchall() if ids else []
     for p in partners:
         ref = f"memory:{p['id']}"
         contra.setdefault(ref, [f"memory:{c}" for c in (p["contradicts"] or [])])
@@ -186,7 +201,8 @@ def recall(conn: psycopg.Connection, cfg: Config, query: str, *, profile: str = 
     for r in exp_rows:
         ref = f"experience:{r['id']}"
         content = f"{r['summary']} — attendu : {r['expected']} — observé : {r['observed']}"[:700]
-        items[ref] = Recalled(ref=ref, kind="experience", status=r["outcome"], provenance="fred", content=content,
+        items[ref] = Recalled(ref=ref, kind="experience", status=r["outcome"],
+                              provenance="external" if r["untrusted"] else "fred", content=content,
                               source_refs=[], score=_score(r, "experience", weights, max_rank, half_life))
 
     # doublons exacts : un seul élément affiché, toutes les références conservées

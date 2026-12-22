@@ -23,7 +23,7 @@ from pydantic import ValidationError
 
 from .. import journal
 from ..contracts import ActorContext, Decision, EffectClass, EvidenceKind, ProgressEvidence, ReservationKind, ToolCallRequest, ToolResult
-from ..db import dumps, jsonb
+from ..db import dumps, jsonb, storable
 from ..errors import BudgetExceeded, LeaseLost
 from . import guards, tasks
 
@@ -92,6 +92,15 @@ def dry_run_budget(rt: Any, task: dict[str, Any], category: str, amount: Any) ->
     return None
 
 
+def contaminate(conn: psycopg.Connection, actor: ActorContext) -> None:
+    """Du contenu externe est entré dans le contexte : le cycle est contaminé, un sous-agent l'est jusqu'à sa fin."""
+    if not actor.tainted:
+        actor.tainted = True
+        conn.execute("UPDATE cycles SET tainted = true WHERE task_id = %s AND ended_at IS NULL", (actor.task_id,))
+        if actor.mandate_id is not None:
+            conn.execute("SELECT mandate_taint(%s)", (actor.mandate_id,))
+
+
 def execute(rt: Any, call: ToolCallRequest, cycle: Any, actor: ActorContext) -> ToolResult:
     conn, task = rt.conn, cycle.task
     tool = rt.registry.get(call.tool)
@@ -99,6 +108,11 @@ def execute(rt: Any, call: ToolCallRequest, cycle: Any, actor: ActorContext) -> 
         journal.emit(conn, "tool_unknown", {"tool": call.tool[:200]}, actor="llm", **_ids(task, actor))
         return ToolResult(status="failed", error_code="unknown_tool",
                           data={"message": f"outil inconnu : {call.tool[:200]}"})
+    if storable(call.arguments) != dumps(call.arguments):       # octet nul ou demi-caractère : rien à en faire
+        journal.emit(conn, "tool_invalid_arguments", {"tool": tool.name, "errors": ["caractère illisible"]},
+                     actor="llm", **_ids(task, actor))
+        return ToolResult(status="failed", error_code="invalid_arguments",
+                          data={"message": "arguments refusés : octet nul ou caractère incomplet"})
     try:
         args = tool.input_model.model_validate(call.arguments)
     except ValidationError as exc:
@@ -128,7 +142,8 @@ def execute(rt: Any, call: ToolCallRequest, cycle: Any, actor: ActorContext) -> 
                                    "execution_id": execution}, **_ids(task, actor))
         return ToolResult(status="failed", error_code=code, data={"message": reason})
 
-    if tool.kinds is not None and task["kind"] not in tool.kinds:
+    # pour un sous-agent, c'est la politique qui répond (capacités du mandat), avec un motif explicite
+    if tool.kinds is not None and task["kind"] not in tool.kinds and task["kind"] != "mandate":
         return denied(f"outil réservé aux tâches de type {', '.join(tool.kinds)}", code="not_applicable",
                       event="tool_not_applicable")
     verdict = rt.policy.evaluate(conn, tool, actor)     # refus par défaut ; vérifié au moment d'agir
@@ -249,5 +264,5 @@ def run(rt: Any, tool: Any, args: Any, execution: UUID, key: str, cycle: Any, ac
     journal.emit(conn, "tool_executed", {"tool": tool.name, "status": result.status, "error_code": result.error_code,
                                          "execution_id": execution}, actor="tool", **_ids(task, actor))
     if result.untrusted_content:
-        actor.tainted = True
+        contaminate(conn, actor)
     return result

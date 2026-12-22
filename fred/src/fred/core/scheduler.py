@@ -19,6 +19,8 @@ from ..settings import Config
 
 def may_open_cycle(conn: psycopg.Connection, cfg: Config, task: dict[str, Any]) -> SchedulingVerdict:
     """Règles 3 (rythme budgétaire) et 4 (réserve de fonctionnement)."""
+    if task["kind"] == "mandate":        # déjà payé : pris sur l'enveloppe du parent, comptée en plein
+        return SchedulingVerdict(may_open=True)
     if task.get("needs_review"):
         return SchedulingVerdict(may_open=False, reason="needs_review")
     s = snap.compute(conn, cfg, task)

@@ -3,6 +3,7 @@ statique (AM-05), mesure comparative (AM-12), puis de la proposition au déploie
 
 from __future__ import annotations
 
+import hashlib
 import pytest
 
 from fred_supervisor import control, deploy, evaluate, releases
@@ -58,6 +59,26 @@ def test_sv10_external_reads_count_even_if_fred_does_not_declare_them(conn, setu
     pid = submit(conn, s, base, GOOD, tainted=False, task_id=task)
     res = evaluate.evaluate(conn, s, str(pid)[:8], run=True)
     assert res["verdict"] == "needs_review" and any("contenu externe" in r for r in res["reasons"])
+
+
+@pytest.mark.parametrize("where", ["document de la tâche", "exécution de la tâche", "fichier du patch"])
+def test_sv10_marked_content_counts_even_if_fred_does_not_declare_it(conn, setup, where):
+    """Contenu externe relu dans l'espace de travail : aucune lecture web dans la tâche qui développe."""
+    s, base = setup
+    task, other = (conn.execute("""INSERT INTO tasks (kind, title, profile, state) VALUES ('step', %s, 'development',
+                                   'succeeded') RETURNING id""", (t,)).fetchone()["id"] for t in ("amélioration", "veille"))
+    text = next(t for t in GOOD.values() if t and len(t) >= 32)
+    digest = hashlib.sha256(text.encode("utf-8")).hexdigest() if where == "fichier du patch" else "ab" * 32
+    if where == "exécution de la tâche":
+        conn.execute("""INSERT INTO sandbox_runs (task_id, argv, cwd, runner, image, inputs_hash, duration_ms, status,
+                                                  untrusted) VALUES (%s, '[]', '.', 'r', 'i', 'h', 1, 'passed', true)""",
+                     (task,))
+    else:
+        conn.execute("""INSERT INTO artifacts (task_id, name, content, content_hash, untrusted)
+                        VALUES (%s, 'x.py', 'x', %s, true)""", (other if where == "fichier du patch" else task, digest))
+    pid = submit(conn, s, base, GOOD, tainted=False, task_id=task)
+    res = evaluate.evaluate(conn, s, str(pid)[:8], run=True)
+    assert res["verdict"] == "needs_review" and any("contenus marqués : 1" in r for r in res["reasons"])
 
 
 @pytest.mark.parametrize("text, label", [

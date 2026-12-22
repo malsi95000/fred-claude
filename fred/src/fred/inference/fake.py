@@ -338,11 +338,51 @@ class DemoFakeLLM(FakeLLM):
                          priority=40),
                     call("finish_cycle", summary="Objectif et deux premières tâches créés."))
             return respond(call("finish_cycle", summary="Démarrage terminé."))
+        if kind == "mandate":
+            return self._mandate(state, results, done)
+        if kind == "step" and "sous-agents" in str((task.get("payload") or {}).get("instructions")):
+            return self._delegating(state, done)
         if kind == "step":
             return self._step(task, state, done)
         if kind == "review":
             return self._review(state, results, done)
         return respond(call("finish_cycle", summary="Rien à faire.", rest_minutes=60))
+
+    @staticmethod
+    def _delegating(state: dict[str, Any], done: set[str]) -> Step:
+        """Phase 5 : deux recherches confiées à des sous-agents, puis une synthèse écrite par la tâche parente."""
+        path = state["task"]["payload"]["acceptance_artifact"]
+        mandates = state.get("mandates", [])
+        if "complete_task" in done or "finish_cycle" in done:
+            return respond(call("finish_cycle", summary="Rien d'autre."))
+        if not mandates:
+            subject = state["task"]["title"].split(" : ", 1)[-1]
+            return respond(*(call("delegate", objective=f"{verb} sur le sujet suivant : {subject}",
+                                  acceptance_criteria="Au moins une source citée, incertitudes signalées",
+                                  profile="research", capabilities=["web_search", "record_memory"], budget_eur=0.07,
+                                  deadline_minutes=60, max_llm_calls=4,
+                                  reason="Recherche séparable, contexte isolé", expected_result="rapport sourcé")
+                             for verb in ("Chercher les bonnes pratiques", "Chercher les pièges connus")),
+                           call("finish_cycle", summary="Deux mandats confiés ; j'attends leurs résultats."))
+        if "write_file" not in done:
+            lines = "\n".join(f"- {m['objective']} : {m['status']}" for m in reversed(mandates))
+            return respond(call("write_file", path=path, content=f"# Synthèse de la veille\n\n{lines}\n"))
+        return respond(call("complete_task", summary="Synthèse écrite à partir des rapports des sous-agents."),
+                       call("finish_cycle", summary="Tâche terminée."))
+
+    @staticmethod
+    def _mandate(state: dict[str, Any], results: list[dict[str, Any]], done: set[str]) -> Step:
+        """Sous-agent : une recherche si le mandat le permet, puis le rapport."""
+        mandate = state.get("mandate") or {}
+        if "web_search" in (mandate.get("capabilities") or []) and "web_search" not in done:
+            return respond(call("web_search", query="tests unittest python bonnes pratiques"))
+        found = [r for m in results if m.get("tool") == "web_search"
+                 for r in ((m["result"].get("data") or {}).get("results") or [])]
+        output: dict[str, Any] = {"summary": f"{len(found)} source(s) trouvée(s) pour : {mandate.get('objective', '')}"[:4000]}
+        if (state.get("result_schema") or {}).get("name") == "report":
+            output |= {"findings": [str(r.get("title")) for r in found], "sources": [r["url"] for r in found],
+                       "recommendations": ["Relire les sources avant de s'y fier"]}
+        return respond(call("submit_result", output=output))
 
     @staticmethod
     def _step(task: dict[str, Any], state: dict[str, Any], done: set[str]) -> Step:
@@ -383,6 +423,12 @@ class DemoFakeLLM(FakeLLM):
             spec = ("Ajouter /version au service et ses tests", "version")
         elif "/health" in title:
             spec = ("Écrire le service /health et ses tests", "health")
+        elif title.startswith("veille"):                     # phase 5 : démonstration de la délégation
+            wanted = next((c["path"] for c in goal.get("criteria") or [] if c.get("type") == "artifact_exists"),
+                          "notes/veille.md")
+            return respond(call("create_task", goal_id=goal.get("id"), title=f"Mener la veille : {goal.get('title')}"[:200],
+                                instructions=f"Confier les recherches à des sous-agents, puis écrire {wanted}.",
+                                acceptance_artifact=wanted, priority=70))
         else:
             slug = "plan-" + re.sub(r"[^a-z0-9]+", "-", title).strip("-")[:40]
             return respond(call("create_task", goal_id=goal.get("id"), title="Rédiger un plan d'action",

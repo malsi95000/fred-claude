@@ -47,8 +47,8 @@ failure_review_delay_minutes = 60
 snapshot_max_tokens = 200
 
 [policy]
-# annexe B (D7 ouverte) ; sandbox_exec et network_read : phase 3 ; external_write : approbation à chaque fois
-allowed_effects = ["internal", "local_read", "sandbox_exec", "network_read"]
+# annexe B (D7 ouverte) ; sandbox_exec et network_read : phase 3 ; delegate : phase 5 ; external_write : approbation
+allowed_effects = ["internal", "local_read", "sandbox_exec", "network_read", "delegate"]
 forbidden = ["financial_trade", "withdrawal", "captcha_solving",
              "self_replication", "host_persistence", "deployment_change"]
 
@@ -67,6 +67,21 @@ max_goals_per_day = 10
 max_tasks_per_day = 30
 max_memories_per_day = 50
 alert_dedup_hours = 24
+
+[delegation]                      # sous-agents (§3.6, §3.7) ; limites copiées en base par fred init, vérifiées par elle
+max_depth = 1                     # un sous-agent ne délègue pas
+max_active_per_task = 3
+max_active_total = 5
+max_deadline_minutes = 1440
+min_budget_eur = 0.05             # seuil d'intérêt : en dessous, la sous-tâche coûte moins cher sans mandat
+dedup_hours = 24                  # même objectif et mêmes entrées dans une tâche racine : pas de nouveau mandat
+max_failures = 2                  # un même mandat raté n'est pas confié une troisième fois dans cette fenêtre
+max_per_day_per_profile = 20      # disjoncteur : au-delà, délégation coupée pour ce profil et alerte
+mandate_effects = ["internal", "local_read", "sandbox_exec", "network_read"]   # ouverts aux sous-agents
+max_output_tokens = 1024          # par appel d'un sous-agent
+max_idle_cycles = 2               # cycles de suite sans progrès : mandat en échec
+max_result_chars = 6000           # résultat remis au parent, tronqué au-delà
+root_alert_share = 0.80           # alerte quand une tâche racine, mandats compris, dépasse cette part du budget du jour
 
 [workspace]                       # fichiers de Fred (effets internal et local_read)
 dir = "var/workspace"
@@ -179,3 +194,4 @@ gateway_url = ""                  # vide : LLM simulé dans le processus ; "http
 [prompts]
 central_directive = "central_directive.v1.md"
 version = "v1"
+mandate = "mandate.v1.md"         # consigne des sous-agents

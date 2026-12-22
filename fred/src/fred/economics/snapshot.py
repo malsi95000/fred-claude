@@ -143,8 +143,9 @@ def compute(conn: psycopg.Connection, cfg: Config, task: dict[str, Any] | None =
             """SELECT r.amount_eur_micros AS amount,
                       (SELECT coalesce(sum(budget_exposure(c.reservation_id)), 0)::bigint FROM spend_ledger c
                         WHERE c.parent_reservation_id = r.reservation_id AND c.entry_type = 'reserve'
-                          AND EXISTS (SELECT 1 FROM spend_ledger o WHERE o.reservation_id = c.reservation_id
-                                      AND o.entry_type = 'commit')) AS used
+                          AND (c.reservation_kind = 'mandate_envelope'       -- mandat : plus disponible pour le cycle
+                               OR EXISTS (SELECT 1 FROM spend_ledger o WHERE o.reservation_id = c.reservation_id
+                                          AND o.entry_type = 'commit'))) AS used
                FROM spend_ledger r WHERE r.reservation_id = %s AND r.entry_type = 'reserve'""",
             (envelope_id,)).fetchone()
         if env:

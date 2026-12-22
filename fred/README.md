@@ -1,6 +1,6 @@
-# Fred — phases 1 à 4 : le noyau sûr, l'action contrôlée, l'autonomie productive, puis l'apprentissage
+# Fred — phases 1 à 5 : noyau sûr, action contrôlée, autonomie productive, apprentissage, délégation
 
-Ce dépôt implémente les phases 1 à 4 de la spécification `FRED_SPEC_TECHNIQUE_V2.5.md` (version 2.5.1).
+Ce dépôt implémente les phases 1 à 5 de la spécification `FRED_SPEC_TECHNIQUE_V2.5.md` (version 2.5.1).
 
 C'est un noyau Python + PostgreSQL qui fait respecter les règles : budgets, permissions, approbations,
 pause et journal. Il est piloté par un **LLM simulé** : aucun appel n'est payant et les prix sont fictifs.
@@ -17,7 +17,10 @@ Ces propositions sont jugées par un **superviseur séparé** (`..\fred-supervis
 
 La phase 4 ajoute l'apprentissage sur preuves (procédures promues par leurs applications vérifiées),
 l'escalade de modèle bornée, la mesure de la mémoire, et, côté superviseur, l'évaluation de la
-performance, les paliers d'autonomie et la passerelle LLM et de sortie. Le LLM reste simulé.
+performance, les paliers d'autonomie et la passerelle LLM et de sortie.
+
+La phase 5 ajoute la délégation : une tâche peut confier un travail borné à un sous-agent. Le LLM reste
+simulé.
 
 ## Démarrage rapide (PowerShell, depuis ce dossier)
 
@@ -86,6 +89,8 @@ le terminal (le worker lancé depuis la page termine d'abord son cycle).
   d'applications, faits et hypothèses à valider, dernière mesure de la mémoire, escalades et promotions,
   et une copie de ce que le superviseur a établi (paliers, appels de la passerelle, sorties demandées,
   verrou du déploiement automatique). La vue de confiance reste `fred-admin`.
+- **Délégation** (phase 5, lecture seule) : mandats en cours et terminés, outils accordés ou refusés, coûts,
+  résultat affirmé par chaque sous-agent, coût du jour par tâche racine, délégations refusées.
 - **Objectifs**, **Tâches** (détail : cycles, actions, artefacts, expérience), **Mémoire** (recherche par
   profil, validation d'un souvenir), **Expériences**, **Fichiers** (espace de travail et messages
   envoyés par le canal simulé), **Messages** de Fred, **Journal** (vérification de la chaîne, ancrage),
@@ -115,6 +120,7 @@ toutes les 5 s, sauf pendant que vous écrivez ou confirmez quelque chose.
 | `memory list` / `memory trial` / `memory recall TEXTE [--profile P]` / `memory validate ID --evidence TEXTE` | mémoire ; `trial` : procédures à l'essai et leur bilan |
 | `eval memory [--keep] [--out FICHIER]` | mesure avec et sans mémoire, mêmes cas, deux bases jetables (rapport dans `var/reports/`) |
 | `experiences` | épisodes construits par le noyau à la fin des tâches |
+| `mandates` | mandats confiés à des sous-agents, coût du jour par tâche racine |
 | `health` | contrôle des invariants (à lancer après un test de longue durée) |
 | `pause [raison]` / `resume` / `clear-trip` | pause et disjoncteurs |
 | `journal [--tail N] [--verify]` / `anchor [--to TEXTE]` | journal chaîné et ancres |
@@ -225,16 +231,60 @@ fonctionner tel quel.
 souvenirs, règle de promotion, cibles d'escalade), puis `fred-admin init` ajoute les tables du
 superviseur de phase 4 et complète `supervisor.toml`.
 
+**Passage en phase 5 d'une base existante** : sauvegarde (`fred-admin backup`), `fred init` (migration 006,
+table `mandates`), puis `fred-admin init`.
+
+## Ce que la phase 5 ajoute
+
+- **Mandat** : l'outil `delegate` confie à un sous-agent un objectif, des critères d'acceptation, des outils, des
+  entrées par référence, un budget, une échéance et un nombre d'appels. Le sous-agent est une tâche du même
+  noyau, pas un processus à part. Il ne voit que son mandat : ni l'historique du parent, ni les objectifs, ni les
+  finances.
+- **Pouvoirs** : au plus ceux du parent. Un sous-agent ne délègue pas, ne déclenche aucun effet externe, ne
+  demande pas de permission. Un outil que le parent n'a pas est retiré du mandat et signalé.
+- **Budget hiérarchique** : l'enveloppe du mandat est prise sur celle du cycle parent, qui reste comptée en plein
+  jusqu'à la fin du dernier mandat. L'inutilisé revient alors.
+- **Limites tenues par la base** (`mandate_create`) : profondeur 1, 3 mandats actifs par tâche et 5 en tout,
+  budget minimal, 20 mandats par jour et par profil (au-delà, alerte). Même objectif et mêmes entrées dans une
+  même tâche racine : refusé pendant 24 h, sauf après un échec, et deux échecs suffisent.
+- **Résultat** : remis au parent comme une donnée à vérifier, avec la liste des documents rendus, que
+  `read_mandate_result` permet de lire. Il est remis à nouveau tant que le modèle n'a pas répondu après l'avoir vu.
+- **Contamination** : un document, un fichier, un souvenir ou une expérience produit après une lecture externe reste
+  marqué, et contamine le cycle qui le relit, quel que soit l'agent. Une exécution en sandbox est marquée dès que
+  l'espace de travail contient un tel fichier. Souvenirs et expériences externes n'apparaissent plus dans le rappel
+  automatique : seul `recall_memory` les donne. Un fichier de moins de 32 octets n'est reconnu que sous le même nom.
+- **Sandbox** : l'exécution est inscrite en base avant de lancer le programme. Un crash ou une sortie illisible ne
+  fait donc disparaître ni l'exécution, ni la vérification qu'elle impose.
+- **Mémoire** : ce qu'un sous-agent écrit est un candidat, visible seulement dans l'arbre de sa tâche racine.
+- **Attente** : une tâche n'est pas reprise tant qu'un de ses mandats est actif. Échéance, arrêt de l'objectif ou
+  crash : le noyau clôt le mandat et rend l'argent.
+- **Vérification** : du code exécuté par un sous-agent déclenche la même vérification indépendante. Un cycle arrêté
+  par une limite est vérifié aussi ; si la vérification ne peut pas avoir lieu, la tâche reste ouverte.
+- **Rythme** : déléguer ne remet pas la stagnation à zéro ; trois cycles sans preuve de progrès mènent à la revue.
+- Le modèle ne reçoit plus que les outils utilisables dans son type de tâche.
+
+Limite connue : le titre et les consignes d'une tâche, le titre d'un objectif et le résumé d'un cycle ne sont pas
+marqués, même écrits après une lecture externe (la spécification limite la contamination au cycle). Un texte piégé
+peut donc influencer un cycle suivant par ce chemin. Les envois externes demandent toujours votre approbation.
+
+Écarts assumés avec la spécification : l'appel au modèle en cours à l'échéance va à son terme et son résultat est
+gardé (il est déjà payé) ; une panne du fournisseur ne consomme pas les appels du mandat, mais reste engagée au
+montant réservé, faute de connaître son coût.
+
+Essai avec le LLM simulé : `fred goal add "Veille sur …" --artifact notes/veille.md`, `fred run --until-idle`,
+puis `fred mandates`. Réglages : section `[delegation]` de `config/fred.toml`.
+
 ## Tests
 
 ```powershell
 .\.venv\Scripts\python -m pytest
 ```
 
-162 tests sur une base dédiée `fred_test`, vidée avant chaque test (quelques minutes). PostgreSQL doit
+269 tests sur une base dédiée `fred_test`, vidée avant chaque test (quelques minutes). Pour aller plus vite, lancez
+plusieurs lots de fichiers en même temps, chacun avec sa base (variable `FRED_TEST_DB`). PostgreSQL doit
 tourner (`fred db start`) : sinon presque tous les tests sont **ignorés** (« s »), pas réussis.
 Onze d'entre eux portent sur l'interface web (jeton, hôte, en-têtes, décisions, worker, port exclusif,
-pages Autonomie et Apprentissage). Les tests marqués `real_sandbox` lancent de vrais conteneurs : comptez une à deux
+pages Autonomie, Apprentissage et Délégation). Les tests marqués `real_sandbox` lancent de vrais conteneurs : comptez une à deux
 minutes de plus. Pour les exclure : `pytest -m "not real_sandbox"`.
 Phase 1 : AT-02, 04, 05, 08, 12, 13, 15 à 19, 21 à 24, 31 à 35, 37, 41, 45 à 54, plus AT-55, 56, 58 et
 les scénarios hostiles. Phase 2 : AT-03, 07, 09, 11, 14, 38, 39, 40 et 44 (adaptés au mémo), le jeu
@@ -247,6 +297,10 @@ fixe de requêtes de rappel, et une version comprimée du test d'endurance. Phas
 
 Phase 4 : promotion et réfutation sur preuves, visibilité des candidats de sous-agent, AT-25
 (escalade et disjoncteur), mesure de la mémoire, passage par la passerelle, page Apprentissage.
+
+Phase 5 (`test_delegation.py`) : AT-26 à AT-29, limites et budgets tenus par la base, échéance, crash du
+sous-agent ou du parent, contexte isolé, contournements, parcours complet de démonstration. Défauts trouvés par deux
+relectures, un test chacun : `test_delegation_guards.py` et `test_containment.py`.
 
 Les tests du superviseur (SV-01 à 12 ; AM-02 à 06, 08, 10 à 12 ; paliers et calibration) sont dans
 `..\fred-supervisor`.
@@ -263,12 +317,13 @@ se met vite au repos : le test vérifie surtout que rien ne dérive (baux, revue
 
 ```text
 config/fred.toml              budgets, limites, scheduler, politique, approbations, mémoire, prix simulés
-prompts/central_directive.v1.md
+prompts/central_directive.v1.md, mandate.v1.md (sous-agents)
 migrations/001_schema.sql     phase 1 : tables, rôles, droits, journal chaîné, fonctions budgétaires
 migrations/002_phase2.sql     phase 2 : réglages du propriétaire, demandes, règle des tranches
 migrations/003_phase3.sql     phase 3 : exécutions sandbox, lectures web, critères, factures, adresses
 migrations/004_selfmod.sql    phase 3 : propositions de modification, artefacts, battements de cœur
 migrations/005_phase4.sql     phase 4 : utilisations des souvenirs, promotion sur preuves, cibles d'escalade
+migrations/006_phase5.sql     phase 5 : mandats, création et clôture contrôlées
 src/fred/
   cli.py, owner.py (actions du propriétaire, partagées par la CLI et le web),
   bootstrap.py, devdb.py, settings.py, db.py, journal.py, contracts.py
@@ -281,8 +336,10 @@ src/fred/
   memory/     sources, recall (rappel plein texte), experiences
   inference/  pricing, fake (LLM simulé : scripté et démonstration), gateway (client de la passerelle)
   learning/   promotion sur preuves, memory_eval (mesure avec et sans mémoire)
+  delegation/ orchestrator (mandats, remise, clôture), results (schémas des résultats)
   tools/      base, registry (registre fermé), files (espace de travail), channel (canal simulé),
-              sandbox (sandbox_run), web (recherche et lecture simulées), selfmod (propositions)
+              sandbox (sandbox_run), web (recherche et lecture simulées), selfmod (propositions),
+              delegation (delegate, read_mandate_result, submit_result)
 tests/
 ```
 
@@ -301,11 +358,14 @@ tests/
   (calibration, D19).
 - Les mesures de la phase 4 (mémoire, paliers, calibration des coûts) ne disent rien d'un vrai modèle
   tant que le LLM est simulé.
-- Phases 5 et suivantes de la spécification.
+- Les sous-agents simulés vérifient les règles, pas l'intérêt réel de déléguer.
+- Phases 6 et suivantes de la spécification.
 
 ## Écarts assumés par rapport à la spécification
 
 - Migrations en SQL numérotées (`migrations/`) plutôt qu'Alembic.
+- **Mandats** : un outil payant hors LLM (recherche) est réservé sur la tâche racine, pas dans l'enveloppe LLM du
+  mandat ; il compte dans le coût du mandat.
 - **AT-40 / AT-44** : le mémo V2.5.1 donne trois objectifs d'importance égale et laisse Fred choisir
   les parts. Pas de plafond sur la pérennité ; à la place : ordre de service équitable, rapport de
   répartition et justification exigée. Le seuil (70 % sur 30 jours) est provisoire : **décision D24 à

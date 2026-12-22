@@ -295,3 +295,62 @@ class ProjectAssessment(BaseModel):   # rédigé par le LLM : donnée non fiable
     unknowns: list[str]
     decision: ProjectDecision
     alternatives: list[str]
+
+# ---------------------------------------------------------------------------
+# Délégation (phase 5, §3.6 et §4.2)
+# ---------------------------------------------------------------------------
+
+class MemoryScope(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+    goal_ids: frozenset[UUID] = frozenset()      # vide : objectif de la tâche seulement
+    kinds: frozenset[RecordKind] = frozenset({RecordKind.FACT, RecordKind.LESSON, RecordKind.PROCEDURE})
+    include_external: bool = True
+
+
+class Mandate(BaseModel):                        # construit par le noyau, jamais par le LLM
+    id: UUID
+    task_id: UUID
+    parent_task_id: UUID
+    root_task_id: UUID
+    depth: int = Field(ge=1)
+    objective: str
+    acceptance_criteria: str
+    profile: TaskProfile
+    inputs: list[str]                            # références, jamais l'historique du parent
+    capabilities: frozenset[str]
+    memory_scope: MemoryScope
+    budget_reservation_id: UUID
+    budget: Money
+    deadline: datetime
+    max_llm_calls: int
+    may_delegate: bool = False
+    result_schema: str                           # nom du modèle attendu en retour (delegation/results.py)
+
+
+class MandateResult(BaseModel):
+    mandate_id: UUID
+    status: Literal["succeeded", "failed", "timeout", "budget_exhausted"]
+    output: dict[str, Any]                       # validé contre result_schema ; donnée non fiable
+    artifact_refs: list[str]
+    untrusted_content: bool                      # constaté par la base : le sous-agent a lu le web
+    cost: Money
+
+
+class DelegateArgs(ToolArgs):
+    """Demande du LLM : le noyau en fait un Mandate, ou la refuse."""
+    objective: str = Field(min_length=10, max_length=2000)
+    acceptance_criteria: str = Field(min_length=3, max_length=2000)
+    profile: Literal["development", "research", "reflection", "memory"] = "research"
+    capabilities: list[str] = Field(default_factory=list, max_length=20)
+    inputs: list[str] = Field(default_factory=list, max_length=10)
+    budget_eur: float = Field(gt=0, le=10)
+    deadline_minutes: int = Field(ge=1, le=100_000)
+    max_llm_calls: int = Field(default=6, ge=1, le=20)
+    result_schema: Literal["report", "artifact"] = "report"
+    memory_scope: MemoryScope = MemoryScope()
+
+
+class Delegator(Protocol):
+    def delegate(self, parent: ActorContext, request: DelegateArgs) -> Mandate: ...
+
+    def collect(self, mandate_id: UUID) -> MandateResult | None: ...

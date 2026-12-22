@@ -20,12 +20,13 @@ from ..contracts import (ActorContext, EffectClass, GoalDomain, Money, ProjectAs
 from ..core import guards
 from ..db import jsonb, set_actor
 from ..economics import assessment as assess
-from ..economics import balance
+from ..economics import balance, stages
 from ..economics import snapshot as snap
 from ..memory import recall as memory_recall
 from ..memory import sources
 from ..settings import eur, fmt_eur
 from .base import InternalTool, ToolEnv, fail, normalize, ok
+from .delegation import DELEGATION_TOOLS
 from .files import ListFiles, ReadFile, WriteFile
 from .sandbox import SandboxRun
 from .selfmod import SELFMOD_TOOLS
@@ -266,6 +267,7 @@ class CreateTask(InternalTool):
 
 class WriteDocument(InternalTool):
     name = "write_document"
+    mandate = True
     input_model = WriteDocumentArgs
     description = "Enregistre un document (artefact interne) pour la tâche en cours."
 
@@ -273,9 +275,9 @@ class WriteDocument(InternalTool):
         conn, task = self.env.conn, self.env.task or {}
         digest = hashlib.sha256(args.content.encode("utf-8")).hexdigest()
         row = conn.execute(
-            """INSERT INTO artifacts (task_id, goal_id, name, content, content_hash)
-               VALUES (%s, %s, %s, %s, %s) RETURNING id""",
-            (actor.task_id, task.get("goal_id"), args.name, args.content, digest)).fetchone()
+            """INSERT INTO artifacts (task_id, goal_id, name, content, content_hash, untrusted)
+               VALUES (%s, %s, %s, %s, %s, %s) RETURNING id""",
+            (actor.task_id, task.get("goal_id"), args.name, args.content, digest, actor.tainted)).fetchone()
         return ok({"artifact_id": str(row["id"]), "content_hash": digest},
                   evidence=[{"kind": "artifact_new", "fingerprint": f"artifact:{args.name}:{digest}",
                              "ref": str(row["id"])}])
@@ -285,12 +287,17 @@ class CompleteTask(InternalTool):
     name = "complete_task"
     input_model = CompleteTaskArgs
     kinds = ("step",)
+    idempotent = True             # la clôture peut être redemandée après un refus ou un report de la vérification
     description = "Demande la clôture de la tâche en cours ; le noyau vérifie son contrôle d'acceptation."
 
     def run(self, args: CompleteTaskArgs, actor: ActorContext) -> ToolResult:
         conn, task = self.env.conn, self.env.task or {}
         if task.get("kind") != "step":
             return fail("not_applicable", "seule une tâche d'exécution se clôt ainsi")
+        self.env.complete_ok = False                 # un refus annule une demande acceptée plus tôt dans le cycle
+        if self.env.delegation.awaited(actor.task_id, self.env.delivered):
+            return fail("pending_mandates", "un mandat de cette tâche est actif, ou vient de finir sans que son "
+                                            "résultat t'ait été remis : termine ce cycle et attends-le")
         pending = conn.execute("SELECT count(*) AS n FROM tool_executions WHERE task_id = %s "
                                "AND state = 'waiting_approval'", (actor.task_id,)).fetchone()["n"]
         if pending:
@@ -298,8 +305,10 @@ class CompleteTask(InternalTool):
         expected = (task.get("payload") or {}).get("acceptance_artifact")
         evidence = []
         if expected:
-            found = conn.execute("SELECT id FROM artifacts WHERE task_id = %s AND name = %s LIMIT 1",
-                                 (actor.task_id, expected)).fetchone()
+            found = conn.execute(                    # document de la tâche ou d'un de ses mandats
+                """SELECT id FROM artifacts WHERE name = %s AND (task_id = %s OR task_id IN (
+                     SELECT task_id FROM mandates WHERE parent_task_id = %s)) LIMIT 1""",
+                (expected, actor.task_id, actor.task_id)).fetchone()
             if not found:
                 return fail("acceptance_failed", f"document attendu absent : {expected}")
             evidence = [{"kind": "subtask_succeeded", "fingerprint": f"task:{actor.task_id}",
@@ -323,6 +332,7 @@ class CompleteTask(InternalTool):
 
 class RecordMemory(InternalTool):
     name = "record_memory"
+    mandate = True
     input_model = RecordMemoryArgs
     description = ("Enregistre un souvenir candidat. Fait, leçon et procédure citent au moins une source "
                    "(source_refs : experience:…, event:…, memory:…, artifact:…) ; contradicts : souvenirs que "
@@ -348,8 +358,10 @@ class RecordMemory(InternalTool):
             row = conn.execute(
                 """INSERT INTO memory_records (kind, status, content, provenance, author_task_id, author_root_task_id,
                                                author_depth, source_refs, confidence, goal_id, importance, contradicts)
-                   VALUES (%s, 'candidate', %s, 'fred', %s, %s, %s, %s, %s, %s, %s, %s) RETURNING id""",
-                (args.kind.value, args.content, actor.task_id, actor.root_task_id, actor.depth,
+                   VALUES (%s, 'candidate', %s, %s, %s, %s, %s, %s, %s, %s, %s, %s) RETURNING id""",
+                (args.kind.value, args.content,
+                 "external" if actor.tainted else "fred",     # écrit après avoir lu du contenu externe (§8.3)
+                 actor.task_id, actor.root_task_id, actor.depth,
                  sources.normalize(args.source_refs), args.confidence, task.get("goal_id"), args.importance,
                  list(args.contradicts))).fetchone()
             journal.emit(conn, "memory_recorded", {"memory_id": row["id"], "kind": args.kind.value,
@@ -361,18 +373,22 @@ class RecordMemory(InternalTool):
 
 class RecallMemory(InternalTool):
     name = "recall_memory"
+    mandate = True
     input_model = RecallMemoryArgs
     idempotent = True
     description = ("Recherche dans la mémoire (souvenirs et expériences), sous budget de tokens ; les "
-                   "contradictions sont présentées ensemble, avec leurs sources.")
+                   "contradictions sont présentées ensemble, avec leurs sources. Un souvenir d'origine externe "
+                   "n'apparaît qu'ici, jamais dans le rappel automatique ; il contamine le cycle.")
 
     def run(self, args: RecallMemoryArgs, actor: ActorContext) -> ToolResult:
         conn, cfg, task = self.env.conn, self.env.cfg, self.env.task or {}
         res = memory_recall.recall(conn, cfg, args.query, profile=task.get("profile", "planning"), actor=actor,
-                                   kinds=list(args.kinds) if args.kinds else None, token_budget=args.token_budget)
+                                   kinds=list(args.kinds) if args.kinds else None, token_budget=args.token_budget,
+                                   **memory_recall.mandate_filter(self.env.mandate, task))
         journal.emit(conn, "memory_recalled", {"query": args.query[:200], "refs": res.refs[:20]}, **_ids(actor))
-        return ok({"items": [i.as_dict() for i in res.items], "tokens": res.tokens, "budget": res.budget,
-                   "dropped": res.dropped})
+        return ToolResult(status="succeeded", untrusted_content=any(i.provenance == "external" for i in res.items),
+                          data={"items": [i.as_dict() for i in res.items], "tokens": res.tokens, "budget": res.budget,
+                                "dropped": res.dropped})
 
 
 class ApplyProcedure(InternalTool):
@@ -405,6 +421,7 @@ class ApplyProcedure(InternalTool):
 class FinishCycle(InternalTool):
     name = "finish_cycle"
     input_model = FinishCycleArgs
+    idempotent = True             # terminer deux cycles avec le même résumé n'est pas une répétition
     description = ("Termine le cycle. rest_minutes : délai de repos proposé (borné par le noyau) ; "
                    "pour une revue, délai avant la revue suivante.")
 
@@ -453,6 +470,9 @@ class ReassessGoal(InternalTool):
                             (args.goal_id,)).fetchone()
         if not goal or goal["permanent"] or goal["status"] not in ("active", "blocked", "waiting_owner"):
             return fail("not_applicable", "objectif inconnu, permanent ou clos")
+        if args.assessment.decision != ProjectDecision.STOP and stages.held_by_mandates(conn, args.goal_id):
+            return fail("mandates_active", "des mandats de cet objectif sont en cours : le coût de la tranche n'est pas "
+                                           "encore connu ; réévalue-le à la prochaine revue")
         stage, error = assess.check_stage(conn, cfg, args.assessment, snap.compute(conn, cfg, task),
                                           first_stage=False, domain=goal["goal_domain"])
         if error:
@@ -627,7 +647,7 @@ TOOL_CLASSES: tuple[type[InternalTool], ...] = (
     CreateGoal, CreateTask, WriteDocument, CompleteTask, RecordMemory, RecallMemory, ApplyProcedure,
     FinishCycle, ReviewTask,
     ReassessGoal, RecordAllocation, JustifyBalance, RequestPermission, WriteFile, ReadFile, ListFiles,
-    GrantPermission, ExportSelf, SendMessage, SandboxRun, WebSearch, FetchUrl, *SELFMOD_TOOLS)
+    GrantPermission, ExportSelf, SendMessage, SandboxRun, WebSearch, FetchUrl, *DELEGATION_TOOLS, *SELFMOD_TOOLS)
 
 
 class ToolRegistry:
@@ -638,5 +658,9 @@ class ToolRegistry:
     def get(self, name: str) -> InternalTool | None:
         return self._tools.get(name)
 
-    def specs(self) -> list[ToolSpec]:
-        return [self._tools[n].spec() for n in sorted(self._tools)]
+    def specs(self, kind: str | None = None, capabilities: frozenset[str] | None = None) -> list[ToolSpec]:
+        """Outils présentés au modèle : ceux qui s'appliquent au type de la tâche (les autres coûteraient des tokens
+        à chaque appel pour être toujours refusés) ; un sous-agent ne voit que ceux de son mandat."""
+        if capabilities is not None:
+            return [self._tools[n].spec() for n in sorted(capabilities) if n in self._tools]
+        return [t.spec() for n, t in sorted(self._tools.items()) if kind is None or t.kinds is None or kind in t.kinds]

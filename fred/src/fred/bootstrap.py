@@ -5,7 +5,7 @@ from __future__ import annotations
 from psycopg import sql
 
 from .db import connect, jsonb
-from .settings import MIGRATIONS_DIR, Config
+from .settings import MIGRATIONS_DIR, Config, eur
 
 PROFILES = ("planning", "reflection", "development", "research",
             "memory", "communication", "finance", "verification")
@@ -98,12 +98,13 @@ def seed(cfg: Config, dbname: str) -> None:
                  limits.get("per_day"), limits.get("per_month")))
         for effect in cfg.policy.get("allowed_effects", []):
             cap = f"effect:{effect}"
-            exists = conn.execute("SELECT 1 FROM permission_grants WHERE capability = %s AND revoked_at IS NULL",
-                                  (cap,)).fetchone()
+            # accordée une seule fois : une permission révoquée par le propriétaire ne revient pas avec `fred init`
+            exists = conn.execute("SELECT 1 FROM permission_grants WHERE capability = %s LIMIT 1", (cap,)).fetchone()
             if not exists:
                 conn.execute("INSERT INTO permission_grants (capability, evidence) VALUES (%s, %s)",
                              (cap, "fred init : config/fred.toml [policy] allowed_effects"))
         approvals, permissions = cfg.section("approvals"), cfg.section("permissions")
+        delegation = cfg.section("delegation")
         settings = {
             "approval_ttl_hours": int(approvals.get("ttl_hours", 72)),
             "approval_cooldown_days": int(approvals.get("cooldown_days", 7)),
@@ -111,6 +112,14 @@ def seed(cfg: Config, dbname: str) -> None:
             "approval_max_per_day": int(approvals.get("max_per_day", 5)),
             "permission_cooldown_days": int(permissions.get("cooldown_days", 14)),
             "permission_max_per_day": int(permissions.get("max_requests_per_day", 3)),
+            "delegation_max_depth": int(delegation.get("max_depth", 1)),
+            "delegation_max_active_per_task": int(delegation.get("max_active_per_task", 3)),
+            "delegation_max_active_total": int(delegation.get("max_active_total", 5)),
+            "delegation_max_deadline_minutes": int(delegation.get("max_deadline_minutes", 1440)),
+            "delegation_min_budget_eur_micros": eur(float(delegation.get("min_budget_eur", 0.05))),
+            "delegation_dedup_hours": int(delegation.get("dedup_hours", 24)),
+            "delegation_max_failures": int(delegation.get("max_failures", 2)),
+            "delegation_max_per_day_per_profile": int(delegation.get("max_per_day_per_profile", 20)),
             "forbidden": list(cfg.policy.get("forbidden", [])),
         }
         for key, value in settings.items():

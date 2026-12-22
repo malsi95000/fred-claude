@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import sys
 import textwrap
 import uuid
@@ -25,8 +26,8 @@ from fred_supervisor import db as sdb  # noqa: E402
 from fred_supervisor import releases  # noqa: E402
 from fred_supervisor.settings import Settings  # noqa: E402
 
-TEMPLATE = "fred_sup_template"
-TEST_DB = "fred_sup_test"
+TEST_DB = os.environ.get("FRED_SUP_TEST_DB", "fred_sup_test")   # une base par processus pour lancer en parallèle
+TEMPLATE = TEST_DB + "_template"
 
 
 @pytest.fixture(scope="session")

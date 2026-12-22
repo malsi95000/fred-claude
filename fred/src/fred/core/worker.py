@@ -18,9 +18,11 @@ from ..errors import LeaseLost
 from ..policy.budget import BudgetGuard
 from ..policy.engine import PolicyEngine
 from ..settings import Config
+from ..delegation import MultiAgentOrchestrator
 from ..memory import experiences
 from ..sandbox import runner as sandboxes
 from ..tools import channel as channels
+from ..tools import sandbox as sandbox_tool
 from ..tools import web as webs
 from ..tools.registry import ToolEnv, ToolRegistry
 from . import approvals, continuity, cycle, tasks
@@ -40,6 +42,7 @@ class Runtime:
     budget: BudgetGuard
     context: ContextBuilder
     lease_lost: threading.Event
+    delegation: MultiAgentOrchestrator
     llms: dict[str, LLMClient] = field(default_factory=dict)   # adaptateur par clé de modèle (§6.7)
 
     def client(self, model_key: str) -> LLMClient | None:
@@ -55,9 +58,11 @@ class Runtime:
                       sandbox=sandbox if sandbox is not None else sandboxes.from_config(cfg),
                       web=web if web is not None else webs.from_config(cfg))
         registry = ToolRegistry(env)
-        return cls(cfg=cfg, conn=conn, dsn=dsn, llm=llm,
-                   worker_id=worker_id or f"worker-{os.getpid()}-{uuid4().hex[:6]}",
-                   env=env, registry=registry, policy=PolicyEngine(cfg), budget=BudgetGuard(),
+        worker_id = worker_id or f"worker-{os.getpid()}-{uuid4().hex[:6]}"
+        policy, budget = PolicyEngine(cfg), BudgetGuard()
+        env.delegation = MultiAgentOrchestrator(conn, cfg, registry, policy, budget, worker_id)
+        return cls(cfg=cfg, conn=conn, dsn=dsn, llm=llm, worker_id=worker_id,
+                   env=env, registry=registry, policy=policy, budget=budget, delegation=env.delegation,
                    context=ContextBuilder(cfg, registry), lease_lost=threading.Event(),
                    llms=dict(fallback or {}))
 
@@ -127,8 +132,10 @@ class Worker:
         if cycle.tripped(conn):
             return "tripped"
         tasks.recover_expired_leases(conn, rt.budget)
+        sandbox_tool.recover(conn, rt.cfg)       # programmes interrompus avec leur cycle
         tasks.ensure_open_review(conn)
         approvals.wake_decided(conn)             # décisions du propriétaire ou demandes expirées
+        rt.delegation.sweep()                    # mandats échus, annulés ou orphelins (phase 5)
         experiences.sweep(conn)                  # tâches terminées sans expérience (crash, annulation)
         now = conn.execute("SELECT now() AS t").fetchone()["t"]
         continuity.respond(conn, rt.cfg, continuity.observe(conn, rt.cfg), now)
@@ -142,7 +149,8 @@ class Worker:
         try:
             outcome = cycle.run_cycle(rt, task)
         except LeaseLost:
-            journal.emit(conn, "lease_lost", {"task_id": task["id"]}, task_id=task["id"])
+            journal.emit(conn, "lease_lost", {"task_id": task["id"]}, task_id=task["id"],
+                         root_task_id=task["root_id"])
             outcome = CycleOutcome.ERROR
         finally:
             hb.stop()
@@ -152,13 +160,8 @@ class Worker:
         return "cycle"
 
     def seconds_until_next(self) -> float:
-        row = self.rt.conn.execute(
-            """SELECT extract(epoch FROM (min(run_after) - now())) AS s FROM tasks
-               WHERE state IN ('ready', 'retry_wait') AND NOT needs_review""").fetchone()
-        poll = float(self.rt.cfg.scheduler.get("idle_poll_seconds", 5))
-        if row["s"] is None:
-            return poll
-        return max(0.0, min(poll, float(row["s"])))
+        poll, wait = float(self.rt.cfg.scheduler.get("idle_poll_seconds", 5)), tasks.seconds_until_next(self.rt.conn)
+        return poll if wait is None else max(0.0, min(poll, wait))
 
     def run(self, max_cycles: int | None = None, until_idle: bool = False,
             max_seconds: float | None = None, log: Any = None, stop: threading.Event | None = None) -> int:

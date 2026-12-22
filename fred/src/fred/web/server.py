@@ -150,6 +150,7 @@ class Api:
                 ("/api/outbox", self.outbox), ("/api/journal", self.journal), ("/api/health", self.health),
                 ("/api/files", self.files), ("/api/files/content", self.file_content),
                 ("/api/autonomy", self.autonomy), ("/api/learning", lambda conn, q: owner.learning_view(conn)),
+                ("/api/delegation", lambda conn, q: owner.delegation_view(conn, self.cfg)),
                 ("/api/worker", lambda conn, q: self.control.status()))]
         self.post_routes: list[tuple[re.Pattern[str], Callable[..., Any]]] = [
             (re.compile(p + r"$"), f) for p, f in (

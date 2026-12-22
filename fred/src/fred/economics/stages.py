@@ -37,11 +37,22 @@ def min_remaining(cfg: Config) -> int:
     return eur(float(cfg.section("stages").get("min_remaining_eur", 0.02)))
 
 
-def block_if_exhausted(conn: psycopg.Connection, cfg: Config, goal_id: UUID | None, now: datetime) -> bool:
-    """Bloque l'objectif si sa tranche est épuisée ; renvoie True si l'objectif est (déjà ou désormais) bloqué."""
+def held_by_mandates(conn: psycopg.Connection, goal_id: UUID | None) -> bool:
+    """Un mandat actif garde ouverte l'enveloppe de son cycle parent : la tranche paraît plus consommée qu'elle ne l'est."""
+    return goal_id is not None and conn.execute(
+        """SELECT 1 FROM mandates m JOIN tasks t ON t.id = m.parent_task_id
+           WHERE t.goal_id = %s AND m.finished_at IS NULL LIMIT 1""", (goal_id,)).fetchone() is not None
+
+
+def block_if_exhausted(conn: psycopg.Connection, cfg: Config, goal_id: UUID | None, now: datetime, *,
+                       unusable: bool = False) -> bool:
+    """Bloque l'objectif si sa tranche est épuisée ; renvoie True si l'objectif est (déjà ou désormais) bloqué.
+    unusable : le reste, même au-dessus du seuil, vient de ne pas suffire à un seul appel."""
     from ..core import tasks                     # import local : core dépend déjà d'economics
+    if held_by_mandates(conn, goal_id):          # enveloppe exposée en plein : le coût réel n'est pas encore connu
+        return False
     st = current(conn, goal_id)
-    if st is None or st["remaining"] >= min_remaining(cfg):
+    if st is None or (st["remaining"] >= min_remaining(cfg) and not unusable):
         return False
     with conn.transaction():
         row = conn.execute("""UPDATE goals SET status = 'blocked', updated_at = now()

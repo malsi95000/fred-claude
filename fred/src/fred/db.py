@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from datetime import date, datetime
 from decimal import Decimal
 from enum import Enum
@@ -30,8 +31,16 @@ def dumps(obj: Any) -> str:
     return json.dumps(obj, default=_default, ensure_ascii=False, sort_keys=True)
 
 
+NUL = re.compile(r"(?<!\\)((?:\\\\)*)\\u0000")            # « \\u0000 » écrit en toutes lettres n'est pas concerné
+
+
+def storable(obj: Any) -> str:
+    """JSON accepté par PostgreSQL, qui refuse l'octet nul et les demi-caractères : remplacés, jamais une erreur."""
+    return NUL.sub("\\1\ufffd", dumps(obj)).encode("utf-8", "replace").decode("utf-8")
+
+
 def jsonb(obj: Any) -> Jsonb:
-    return Jsonb(obj, dumps=dumps)
+    return Jsonb(obj, dumps=storable)
 
 
 def connect(dsn: str, autocommit: bool = True) -> psycopg.Connection:

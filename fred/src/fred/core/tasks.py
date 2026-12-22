@@ -7,14 +7,21 @@ from typing import Any
 from uuid import UUID
 
 import psycopg
+from psycopg import errors as pgerr
 
 from .. import journal
+from ..contracts import Money
 from ..errors import LeaseLost
 
 # Ordre : premier démarrage, revue, puis l'objectif permanent le plus en retard sur la part que Fred lui a
 # allouée ce mois-ci (parts égales sans allocation : importance égale des trois objectifs, mémo V2.5.1),
-# puis la priorité. Les tâches d'un objectif bloqué (tranche épuisée), en attente ou différé ne sont pas
+# puis la priorité. Un mandat passe avant les étapes : son budget est déjà réservé et sa tâche parente, qui
+# n'est pas réclamée tant qu'un de ses mandats est actif, l'attend. Les tâches d'un objectif bloqué (tranche épuisée), en attente ou différé ne sont pas
 # réclamées.
+CLAIMABLE = """t.state IN ('ready', 'retry_wait') AND NOT t.needs_review
+    AND (g.id IS NULL OR g.status NOT IN ('blocked', 'waiting_owner', 'proposed', 'done', 'abandoned'))
+    AND NOT EXISTS (SELECT 1 FROM mandates m WHERE m.parent_task_id = t.id AND m.finished_at IS NULL)"""
+
 CLAIM_SQL = """
 WITH spent AS (
   SELECT g.goal_domain AS domain, sum(budget_exposure(r.reservation_id))::float8 AS s
@@ -38,9 +45,8 @@ WHERE id = (
   LEFT JOIN spent s ON s.domain = g.goal_domain
   LEFT JOIN planned p ON p.domain = g.goal_domain
   CROSS JOIN has_plan h
-  WHERE t.state IN ('ready', 'retry_wait') AND t.run_after <= now() AND NOT t.needs_review
-    AND (g.id IS NULL OR g.status NOT IN ('blocked', 'waiting_owner', 'proposed', 'done', 'abandoned'))
-  ORDER BY (t.kind = 'first_start') DESC, (t.kind = 'review') DESC,
+  WHERE """ + CLAIMABLE + """ AND t.run_after <= now()
+  ORDER BY (t.kind = 'first_start') DESC, (t.kind = 'review') DESC, (t.kind = 'mandate') DESC,
            (coalesce(s.s, 0) + 1) / greatest(coalesce(p.p, CASE WHEN h.any THEN 0 ELSE 1 END), 1),
            t.priority DESC, t.run_after
   LIMIT 1
@@ -52,6 +58,13 @@ RETURNING *
 
 def claim_next(conn: psycopg.Connection, worker_id: str, lease_s: float) -> dict[str, Any] | None:
     return conn.execute(CLAIM_SQL, {"worker": worker_id, "lease": lease_s}).fetchone()
+
+
+def seconds_until_next(conn: psycopg.Connection) -> float | None:
+    """Délai avant la prochaine tâche réclamable, selon les mêmes conditions que claim_next."""
+    s = conn.execute("SELECT extract(epoch FROM (min(t.run_after) - now())) AS s FROM tasks t "
+                     "LEFT JOIN goals g ON g.id = t.goal_id WHERE " + CLAIMABLE).fetchone()["s"]
+    return None if s is None else float(s)
 
 
 def heartbeat(conn: psycopg.Connection, task_id: UUID, worker_id: str, lease_s: float) -> bool:
@@ -178,21 +191,68 @@ def recover_expired_leases(conn: psycopg.Connection, budget: Any) -> list[dict[s
                                      ELSE last_error END,
                    worker_id = NULL, lease_until = NULL, updated_at = now()
                WHERE state = 'running' AND lease_until < now()
-               RETURNING id, state, kind""").fetchall()
+               RETURNING id, root_id, depth, state, kind,
+                         (SELECT m.id FROM mandates m WHERE m.task_id = tasks.id) AS mandate_id""").fetchall()
         for r in rows:
-            journal.emit(conn, "lease_recovered", {"task_id": r["id"], "new_state": r["state"]}, task_id=r["id"])
+            with journal.scope_of(r):
+                journal.emit(conn, "lease_recovered", {"task_id": r["id"], "new_state": r["state"]}, task_id=r["id"],
+                             root_task_id=r["root_id"])
             recovered.append(r)
     for cyc in conn.execute(
             """SELECT c.id, c.budget_reservation_id FROM cycles c JOIN tasks t ON t.id = c.task_id
                WHERE c.ended_at IS NULL AND t.state <> 'running'""").fetchall():
-        close_dead_cycle(conn, budget, cyc["id"], cyc["budget_reservation_id"])
+        try:
+            close_dead_cycle(conn, budget, cyc["id"], cyc["budget_reservation_id"])
+        except (pgerr.RaiseException, pgerr.DeadlockDetected) as exc:     # le worker dépossédé dépense encore
+            journal.emit(conn, "cycle_recovery_deferred", {"cycle_id": cyc["id"], "reason": exc.diag.message_primary})
     return recovered
+
+
+def lock_open_cycle(conn: psycopg.Connection, cycle_id: UUID, *, wait: bool = True) -> bool:
+    """Un seul worker solde un cycle : verrou, puis relecture. NO KEY : un appel en cours référence ce cycle."""
+    return conn.execute("SELECT 1 FROM cycles WHERE id = %s AND ended_at IS NULL FOR NO KEY UPDATE"
+                        + ("" if wait else " SKIP LOCKED"), (cycle_id,)).fetchone() is not None
+
+
+OPEN_CHILDREN_SQL = """
+SELECT r.reservation_id, r.reservation_kind, r.amount_micros, r.currency FROM spend_ledger r
+WHERE r.parent_reservation_id = %s AND r.entry_type = 'reserve'
+  AND NOT EXISTS (SELECT 1 FROM spend_ledger o WHERE o.reservation_id = r.reservation_id
+                  AND o.entry_type IN ('commit', 'release'))
+"""
+
+
+def settle_envelope(conn: psycopg.Connection, budget: Any, envelope_id: UUID, reason: str) -> int:
+    """Fin d'un cycle : engage au montant réservé les appels restés ouverts, puis clôt l'enveloppe.
+
+    Un mandat encore actif garde l'enveloppe ouverte, exposée en plein (§3.7) ; elle sera close avec le dernier
+    d'entre eux. Renvoie le coût propre du cycle, mandats non compris (ils ont leurs propres cycles)."""
+    held = False
+    for leaf in conn.execute(OPEN_CHILDREN_SQL, (envelope_id,)).fetchall():
+        if leaf["reservation_kind"] == "mandate_envelope":
+            held = True
+            continue
+        budget.commit(conn, leaf["reservation_id"], Money(micros=leaf["amount_micros"], currency=leaf["currency"]),
+                      reason=reason)
+    is_open = conn.execute("""SELECT NOT EXISTS (SELECT 1 FROM spend_ledger WHERE reservation_id = %s
+                              AND entry_type IN ('commit', 'release')) AS o""", (envelope_id,)).fetchone()["o"]
+    if is_open and not held:
+        budget.close(conn, envelope_id)
+    return int(conn.execute(
+        """SELECT coalesce(sum(budget_exposure(reservation_id)), 0)::bigint AS s FROM spend_ledger
+           WHERE parent_reservation_id = %s AND entry_type = 'reserve'
+             AND reservation_kind <> 'mandate_envelope'""", (envelope_id,)).fetchone()["s"])
 
 
 def close_dead_cycle(conn: psycopg.Connection, budget: Any, cycle_id: UUID, envelope_id: UUID | None) -> None:
     """Engage au montant réservé (hypothèse prudente) les réservations restées ouvertes, puis clôt l'enveloppe."""
-    from ..contracts import Money
-    with conn.transaction():
+    owner = conn.execute("""SELECT t.id AS task_id, t.root_id AS root_task_id, t.depth, m.id AS mandate_id
+                            FROM cycles c JOIN tasks t ON t.id = c.task_id LEFT JOIN mandates m ON m.task_id = t.id
+                            WHERE c.id = %s""", (cycle_id,)).fetchone()
+    ids = {k: owner[k] for k in ("task_id", "root_task_id")}
+    with journal.scope_of(owner), conn.transaction():
+        if not lock_open_cycle(conn, cycle_id, wait=False):        # un autre worker s'en charge, ou l'a fait
+            return
         # Effets interrompus : externe non idempotent → issue inconnue (jamais rejoué) ; interne → échec.
         # Toute exécution `running` de la tâche appartient au cycle mort (une tâche n'a qu'un cycle à la fois),
         # y compris une action approuvée proposée lors d'un cycle précédent.
@@ -205,7 +265,7 @@ def close_dead_cycle(conn: psycopg.Connection, budget: Any, cycle_id: UUID, enve
                      AND (cycle_id = %s OR task_id = (SELECT task_id FROM cycles WHERE id = %s))
                    RETURNING id, tool, state""", (cycle_id, cycle_id)).fetchall():
             journal.emit(conn, "execution_interrupted", {"execution_id": x["id"], "tool": x["tool"],
-                                                         "state": x["state"]})
+                                                         "state": x["state"]}, **ids)
             for res in conn.execute(                    # dépense de l'action : engagée au réservé, par prudence
                     """SELECT r.reservation_id, r.amount_micros, r.currency FROM spend_ledger r
                        WHERE r.entry_type = 'reserve' AND r.reservation_kind = 'expense'
@@ -220,24 +280,7 @@ def close_dead_cycle(conn: psycopg.Connection, budget: Any, cycle_id: UUID, enve
                 conn.execute("INSERT INTO outbox (kind, body, ref_id) VALUES ('blocker', %s, %s)",
                              (f"Crash pendant {x['tool']} (exécution {x['id']}) : issue inconnue, aucune répétition "
                               "automatique. Vérifiez l'effet puis tranchez avec fred resolve.", x["id"]))
-        if envelope_id:
-            for leaf in conn.execute(
-                    """SELECT r.reservation_id, r.amount_micros, r.currency FROM spend_ledger r
-                       WHERE r.parent_reservation_id = %s AND r.entry_type = 'reserve'
-                         AND NOT EXISTS (SELECT 1 FROM spend_ledger o WHERE o.reservation_id = r.reservation_id
-                                         AND o.entry_type IN ('commit', 'release'))""",
-                    (envelope_id,)).fetchall():
-                budget.commit(conn, leaf["reservation_id"], Money(micros=leaf["amount_micros"],
-                                                                   currency=leaf["currency"]),
-                              reason="engagé au montant réservé après crash")
-            open_env = conn.execute(
-                """SELECT 1 FROM spend_ledger WHERE reservation_id = %s AND entry_type = 'reserve'
-                   AND NOT EXISTS (SELECT 1 FROM spend_ledger o WHERE o.reservation_id = %s
-                                   AND o.entry_type IN ('commit', 'release'))""",
-                (envelope_id, envelope_id)).fetchone()
-            cost = budget.close(conn, envelope_id) if open_env else 0
-        else:
-            cost = 0
+        cost = settle_envelope(conn, budget, envelope_id, "engagé au montant réservé après crash") if envelope_id else 0
         conn.execute("""UPDATE cycles SET ended_at = now(), outcome = 'error', cost_eur_micros = %s,
                         summary = 'clos après crash' WHERE id = %s""", (cost, cycle_id))
-        journal.emit(conn, "cycle_recovered", {"cycle_id": cycle_id, "cost_eur_micros": cost})
+        journal.emit(conn, "cycle_recovered", {"cycle_id": cycle_id, "cost_eur_micros": cost}, **ids)

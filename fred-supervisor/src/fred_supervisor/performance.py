@@ -214,8 +214,12 @@ def _decide(conn: psycopg.Connection, snap: dict[str, Any], outcome: str, method
             detail: dict[str, Any]) -> None:
     g = snap["goal_id"]
     facts = conn.execute(
+        # appels et achats engagés, chacun une fois ; les enveloppes les répètent, et celle d'un cycle dont un mandat
+        # est actif n'est pas encore close
         """SELECT (SELECT coalesce(sum(l.amount_eur_micros), 0) FROM supervisor.spend_ledger l
-                   JOIN public.tasks t ON t.id = l.task_id WHERE t.goal_id = %(g)s AND l.entry_type = 'commit') AS cost,
+                   JOIN supervisor.spend_ledger r ON r.reservation_id = l.reservation_id AND r.entry_type = 'reserve'
+                   JOIN public.tasks t ON t.id = l.task_id WHERE t.goal_id = %(g)s AND l.entry_type = 'commit'
+                     AND r.reservation_kind IN ('call', 'expense')) AS cost,
                   (SELECT count(*) FROM public.cycles c JOIN public.tasks t ON t.id = c.task_id
                    WHERE t.goal_id = %(g)s) AS cycles,
                   (SELECT coalesce(array_agg(DISTINCT l.model), '{}') FROM public.llm_calls l

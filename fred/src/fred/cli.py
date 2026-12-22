@@ -321,6 +321,26 @@ def cmd_experiences(cfg: Config, args: argparse.Namespace) -> None:
                   f"    observé : {r['observed'][:200]}")
 
 
+def cmd_mandates(cfg: Config, args: argparse.Namespace) -> None:
+    with _admin(cfg) as conn:
+        view = _owner(owner.delegation_view, conn, cfg)
+    labels = {"active": "actif", "succeeded": "réussi", "failed": "échoué", "timeout": "échéance dépassée",
+              "budget_exhausted": "budget épuisé"}
+    if not view["mandates"]:
+        print("Aucun mandat : Fred n'a encore rien délégué.")
+    for m in view["mandates"]:
+        cost = f"{(m['cost_eur_micros'] or 0) / 1e6:.4f} € sur {m['budget_eur_micros'] / 1e6:.2f} €"
+        print(f"{str(m['id'])[:8]} {m['created_at']:%Y-%m-%d %H:%M} [{labels[m['status']]}] {m['objective'][:100]}\n"
+              f"    pour « {m['parent_title'][:60]} » — {m['profile']}, {m['llm_calls']} appel(s), {cost}"
+              + (", a lu du contenu externe" if m["untrusted_content"] else "")
+              + (f"\n    capacités refusées : {', '.join(m['refused_capabilities'])}" if m["refused_capabilities"] else "")
+              + (f"\n    motif : {m['reason']}" if m["reason"] and m["status"] != "succeeded" else ""))
+    if view["roots_today"]:
+        print("Coût du jour par tâche racine, mandats compris :")
+        for r in view["roots_today"]:
+            print(f"    {r['spent'] / 1e6:.4f} €  {r['title'][:70]}" + (f" ({r['mandates']} mandat(s))" if r["mandates"] else ""))
+
+
 def cmd_health(cfg: Config, args: argparse.Namespace) -> None:
     from .core import health
     with _admin(cfg) as conn:
@@ -434,7 +454,7 @@ def cmd_web(cfg: Config, args: argparse.Namespace) -> None:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(prog="fred", description="Fred — agent autonome, phases 1 à 3 (LLM simulé)")
+    p = argparse.ArgumentParser(prog="fred", description="Fred — agent autonome, phases 1 à 5 (LLM simulé)")
     sub = p.add_subparsers(dest="command", required=True)
     d = sub.add_parser("db", help="serveur PostgreSQL local de développement")
     d.add_argument("action", choices=["init", "start", "stop", "status"])
@@ -502,6 +522,8 @@ def build_parser() -> argparse.ArgumentParser:
     m.add_argument("--evidence")
     m.set_defaults(func=cmd_memory)
     sub.add_parser("experiences", help="expériences enregistrées par le noyau").set_defaults(func=cmd_experiences)
+    sub.add_parser("mandates", help="mandats confiés à des sous-agents, coûts par tâche racine").set_defaults(
+        func=cmd_mandates)
     ev = sub.add_parser("eval", help="mesures de la phase 4 : memory (mêmes cas avec et sans mémoire)")
     ev.add_argument("what", choices=["memory"])
     ev.add_argument("--keep", action="store_true", help="garder les deux bases jetables pour les examiner")

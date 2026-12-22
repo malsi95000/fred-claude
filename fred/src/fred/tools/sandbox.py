@@ -4,21 +4,27 @@ Le noyau enregistre tout (commande, sortie standard et d'erreur, code retour, du
 dans `sandbox_runs`. Un contrôle nommé (`check`) qui passe d'échec à réussite, sur un état de l'espace
 de travail jamais vu pour ce contrôle, produit une preuve `check_passed` (§6.8). Les fichiers produits
 par le programme ne comptent pas comme preuves : un programme pourrait en fabriquer sans fin.
+
+La ligne est inscrite avant de lancer le programme (`running`), puis complétée : ni un crash ni une sortie
+illisible n'effacent l'exécution ou sa contamination.
 """
 
 from __future__ import annotations
 
 import hashlib
 from pathlib import Path
+from typing import Any
 
+import psycopg
 from pydantic import Field, field_validator
 
 from .. import journal
 from ..contracts import ActorContext, EffectClass, ToolArgs, ToolResult
 from ..core import guards
 from ..db import jsonb
+from ..sandbox.runner import SandboxResult
 from .base import InternalTool, fail, ok
-from .files import WorkspaceError, resolve, root, used_bytes
+from .files import WorkspaceError, resolve, root, untrusted, used_bytes
 
 RETURNED_CHARS = 4000
 
@@ -61,8 +67,48 @@ def diff(before: dict[str, tuple[int, str]], after: dict[str, tuple[int, str]]) 
     return files
 
 
+Snapshot = dict[str, tuple[int, str]]
+
+
+def _external(conn: psycopg.Connection, *states: Snapshot) -> bool:
+    return untrusted(conn, {(path, digest, size) for s in states for path, (size, digest) in s.items()})
+
+
+def _text(output: str | None) -> str:
+    """Sortie d'un programme, sans octet nul : ni la base ni le modèle ne l'acceptent."""
+    return (output or "").replace("\x00", "\ufffd")
+
+
+def _close(conn: psycopg.Connection, run_id: Any, status: str, res: Any, files: list[dict], external: bool,
+           limit: int) -> None:
+    out, err = (_text(t)[:limit] for t in (res.stdout, res.stderr or res.error))
+    conn.execute("SELECT sandbox_run_finish(%s, %s, %s, %s, %s, %s, %s, %s, %s)",
+                 (run_id, status, res.exit_code, res.timed_out, res.duration_ms, out, err, jsonb(files), external))
+
+
+def recover(conn: psycopg.Connection, cfg: Any) -> int:
+    """Exécutions interrompues avec leur cycle (crash) : closes en erreur, fichiers apparus depuis attribués."""
+    rows = conn.execute("""SELECT r.id, r.task_id, r.before_hashes, t.root_id FROM sandbox_runs r
+                           JOIN tasks t ON t.id = r.task_id JOIN cycles c ON c.id = r.cycle_id
+                           WHERE r.status = 'running' AND c.ended_at IS NOT NULL""").fetchall()
+    n = 0
+    for r in rows:
+        files = [{"path": path, "change": "modified", "bytes": size, "sha256": digest}
+                 for path, (size, digest) in snapshot(root(cfg)).items() if digest not in (r["before_hashes"] or [])]
+        try:
+            _close(conn, r["id"], "error", SandboxResult(None, False, 0, error="exécution interrompue par un crash"),
+                   files, False, 200)
+        except psycopg.errors.RaiseException:              # un autre worker vient de la clore
+            continue
+        journal.emit(conn, "sandbox_run_recovered", {"run_id": r["id"], "files": len(files)}, task_id=r["task_id"],
+                     root_task_id=r["root_id"])
+        n += 1
+    return n
+
+
 class SandboxRun(InternalTool):
     name = "sandbox_run"
+    mandate = True
     effect = EffectClass.SANDBOX_EXEC
     input_model = SandboxRunArgs
     idempotent = True     # relancer après une correction est normal ; la répétition est filtrée plus finement ici
@@ -100,6 +146,7 @@ class SandboxRun(InternalTool):
                       int(s.get("max_timeout_seconds", 300)))
         before = snapshot(base)
         inputs_hash = hashlib.sha256(repr(sorted(before.items())).encode()).hexdigest()
+        external = actor.tainted or _external(conn, before)          # le programme a pu le lire
         same = conn.execute(
             """SELECT status FROM sandbox_runs WHERE task_id = %s AND argv = %s AND cwd = %s AND inputs_hash = %s
                AND status IN ('passed', 'failed') ORDER BY created_at DESC LIMIT 1""",
@@ -107,9 +154,28 @@ class SandboxRun(InternalTool):
         if same:
             return fail("repetition", f"même commande sur un espace de travail inchangé : résultat déjà connu "
                                       f"({same['status']}). Modifier le code avant de relancer.")
-        res = runner.run(list(args.argv), base, cwd, timeout)
+        previous = None
+        if args.check:
+            previous = conn.execute(
+                """SELECT status FROM sandbox_runs WHERE task_id = %s AND check_name = %s
+                   ORDER BY created_at DESC LIMIT 1""", (actor.task_id, args.check)).fetchone()
+        limit = int(s.get("max_output_chars", 20000))
+        run_id = conn.execute(
+            """INSERT INTO sandbox_runs (task_id, cycle_id, execution_id, check_name, argv, cwd, runner, image,
+                                         inputs_hash, duration_ms, status, untrusted, before_hashes)
+               VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, 0, 'running', %s, %s) RETURNING id""",
+            (actor.task_id, env.cycle_id, (env.current_execution or {}).get("id"), args.check,
+             jsonb(list(args.argv)), cwd, runner.name, runner.image, inputs_hash, external,
+             sorted({digest for _, digest in before.values()}))).fetchone()["id"]
+        try:
+            res = runner.run(list(args.argv), base, cwd, timeout)
+        except Exception as exc:
+            _close(conn, run_id, "error", SandboxResult(None, False, 0, error=str(exc)[:500]),
+                   diff(before, snapshot(base)), external, limit)
+            raise
         after = snapshot(base)
         files = diff(before, after)
+        external = external or _external(conn, after)      # un autre worker a pu écrire pendant l'exécution
         note = None
         if used_bytes(cfg) > int(cfg.section("workspace").get("max_total_bytes", 20_000_000)):
             for f in files:                     # volume dépassé : on retire ce que le programme a créé
@@ -122,21 +188,7 @@ class SandboxRun(InternalTool):
             status = "timeout"
         else:
             status = "passed" if res.exit_code == 0 else "failed"
-        limit = int(s.get("max_output_chars", 20000))
-        previous = None
-        if args.check:
-            previous = conn.execute(
-                """SELECT status FROM sandbox_runs WHERE task_id = %s AND check_name = %s
-                   ORDER BY created_at DESC LIMIT 1""", (actor.task_id, args.check)).fetchone()
-        run_id = conn.execute(
-            """INSERT INTO sandbox_runs (task_id, cycle_id, execution_id, check_name, argv, cwd, runner, image,
-                                         inputs_hash, exit_code, timed_out, duration_ms, stdout, stderr, files,
-                                         status)
-               VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s) RETURNING id""",
-            (actor.task_id, env.cycle_id, (env.current_execution or {}).get("id"), args.check,
-             jsonb(list(args.argv)), cwd, runner.name, runner.image, inputs_hash, res.exit_code, res.timed_out,
-             res.duration_ms, res.stdout[:limit], (res.stderr or res.error or "")[:limit], jsonb(files),
-             status)).fetchone()["id"]
+        _close(conn, run_id, status, res, files, external, limit)
         journal.emit(conn, "sandbox_run", {"run_id": run_id, "status": status, "exit_code": res.exit_code,
                                            "check": args.check, "duration_ms": res.duration_ms},
                      actor="tool", task_id=actor.task_id, root_task_id=actor.root_task_id, trace_id=actor.trace_id)
@@ -147,8 +199,10 @@ class SandboxRun(InternalTool):
             evidence = [{"kind": "check_passed", "fingerprint": f"check:{args.check}:{inputs_hash}",
                          "ref": str(run_id)}]
         data = {"run_id": str(run_id), "status": status, "exit_code": res.exit_code, "timed_out": res.timed_out,
-                "duration_ms": res.duration_ms, "stdout": res.stdout[-RETURNED_CHARS:],
-                "stderr": res.stderr[-RETURNED_CHARS:], "files": files[:50], "check": args.check}
+                "duration_ms": res.duration_ms, "stdout": _text(res.stdout)[-RETURNED_CHARS:],
+                "stderr": _text(res.stderr)[-RETURNED_CHARS:], "files": files[:50], "check": args.check}
         if note:
             data["note"] = note
-        return ok(data, evidence=evidence)
+        result = ok(data, evidence=evidence)
+        result.untrusted_content = external
+        return result

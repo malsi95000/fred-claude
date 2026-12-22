@@ -2,18 +2,51 @@
 
 from __future__ import annotations
 
-from typing import Any
+from contextlib import contextmanager, nullcontext
+from contextvars import ContextVar
+from typing import Any, ContextManager, Iterator
 from uuid import UUID, uuid4
 
 import psycopg
 
 from .db import jsonb
 
+_MANDATE: ContextVar[dict[str, Any] | None] = ContextVar("fred_mandate", default=None)
+
+
+@contextmanager
+def mandate_scope(mandate_id: UUID, depth: int) -> Iterator[None]:
+    """Pendant un cycle de sous-agent, chaque événement porte le mandat et la profondeur (§3.6)."""
+    token = _MANDATE.set({"mandate_id": mandate_id, "depth": depth})
+    try:
+        yield
+    finally:
+        _MANDATE.reset(token)
+
+
+@contextmanager
+def outside_mandate() -> Iterator[None]:
+    """Travaux du noyau faits pendant le cycle d'un sous-agent, mais qui concernent d'autres tâches."""
+    token = _MANDATE.set(None)
+    try:
+        yield
+    finally:
+        _MANDATE.reset(token)
+
+
+def scope_of(row: dict[str, Any]) -> ContextManager[None]:
+    """Portée du mandat d'une ligne {mandate_id, depth}, hors d'un cycle ; sans effet pour une tâche ordinaire."""
+    return mandate_scope(row["mandate_id"], row["depth"]) if row.get("mandate_id") else nullcontext()
+
 
 def emit_row(conn: psycopg.Connection, kind: str, payload: dict[str, Any] | None = None, *,
              actor: str = "kernel", trace_id: UUID | None = None, task_id: UUID | None = None,
              root_task_id: UUID | None = None, goal_id: UUID | None = None) -> dict[str, Any]:
     """Ajoute un événement et renvoie {seq, id} ; seq, ts, db_role et empreintes imposés par le trigger."""
+    scope = _MANDATE.get()
+    if scope is not None:
+        payload = {**scope, **(payload or {})}
+        actor = "subagent" if actor == "llm" else actor
     return conn.execute(
         """INSERT INTO events (trace_id, root_task_id, task_id, goal_id, kind, actor, db_role,
                                payload, prev_hash, hash)

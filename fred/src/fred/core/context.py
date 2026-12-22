@@ -12,14 +12,19 @@ from typing import Any
 
 import psycopg
 
-from ..contracts import ActorContext, LLMRequest, ModelChoice, TaskProfile
-from ..db import dumps
+from ..contracts import ActorContext, LLMRequest, Mandate, ModelChoice, TaskProfile
+from ..db import dumps, set_actor
 from ..economics import balance, stages
 from ..economics import snapshot as snap
-from ..memory import experiences
+from ..delegation import results
+from ..memory import experiences, sources
 from ..settings import PROMPTS_DIR, Config, fmt_eur
+from ..tools.web import wrap_untrusted
 
 SNAPSHOT_TAG = "[instantané financier]"
+
+
+INPUT_CHARS = 4000                 # par entrée transmise à un sous-agent ; la coupure est signalée
 
 
 class ContextBuilder:
@@ -30,6 +35,8 @@ class ContextBuilder:
         self.prompt_version = prompts.get("version", "v1")
         self.directive = (PROMPTS_DIR / prompts.get("central_directive", "central_directive.v1.md")).read_text(
             encoding="utf-8")
+        mandate_prompt = PROMPTS_DIR / prompts.get("mandate", "mandate.v1.md")
+        self.mandate_directive, self.mandate_version = mandate_prompt.read_text(encoding="utf-8"), mandate_prompt.stem
 
     def rules_summary(self, conn: psycopg.Connection) -> str:
         grants = [r["capability"] for r in conn.execute(
@@ -49,7 +56,7 @@ class ContextBuilder:
     def state(self, conn: psycopg.Connection, task: dict[str, Any], actor: ActorContext) -> dict[str, Any]:
         goal = None
         if task.get("goal_id"):
-            goal = conn.execute("SELECT id, title, status, goal_domain, success_criteria, stop_criteria "
+            goal = conn.execute("SELECT id, title, status, goal_domain, success_criteria, stop_criteria, criteria "
                                 "FROM goals WHERE id = %s", (task["goal_id"],)).fetchone()
         state: dict[str, Any] = {
             "task": {k: task.get(k) for k in ("id", "kind", "title", "profile", "goal_id", "payload",
@@ -74,6 +81,11 @@ class ContextBuilder:
             if st is not None:
                 state["stage"] = {"version": st["version"], "stage_max": fmt_eur(st["stage_max"]),
                                   "spent": fmt_eur(st["spent"]), "remaining": fmt_eur(st["remaining"])}
+        mandates = conn.execute(                 # suivi seulement : le résultat est remis à part, balisé
+            """SELECT id, left(objective, 200) AS objective, status, deadline, cost_eur_micros FROM mandates
+               WHERE parent_task_id = %s ORDER BY created_at DESC LIMIT 10""", (task["id"],)).fetchall()
+        if mandates:
+            state["mandates"] = [{**m, "status": m["status"] or "active"} for m in mandates]
         if task["kind"] == "review":
             state["needs_review_tasks"] = conn.execute(
                 """SELECT id, title, stagnant_cycles, cycles_since_review FROM tasks
@@ -107,8 +119,70 @@ class ContextBuilder:
                    ORDER BY created_at DESC LIMIT 10""").fetchall()
         return json.loads(dumps(state))
 
+    def mandate_state(self, conn: psycopg.Connection, task: dict[str, Any], actor: ActorContext,
+                      mandate: Mandate) -> dict[str, Any]:
+        """Contexte d'un sous-agent (§3.6) : son mandat et ses propres cycles. Rien de l'historique du parent,
+        ni des objectifs, ni des finances de Fred."""
+        return json.loads(dumps({
+            "task": {"id": task["id"], "kind": "mandate", "profile": task["profile"]},
+            "mandate": {"id": mandate.id, "objective": mandate.objective,
+                        "acceptance_criteria": mandate.acceptance_criteria, "deadline": mandate.deadline,
+                        "capabilities": sorted(mandate.capabilities)},
+            "inputs": self._inputs(conn, actor, mandate),
+            "result_schema": {"name": mandate.result_schema,
+                              "schema": results.SCHEMAS[mandate.result_schema].model_json_schema()},
+            "recent_cycles": conn.execute(
+                """SELECT outcome, summary, ended_at FROM cycles WHERE task_id = %s AND ended_at IS NOT NULL
+                   ORDER BY ended_at DESC LIMIT 5""", (task["id"],)).fetchall(),
+            "executions": conn.execute(
+                """SELECT tool, state, policy_reason, left(result_ref, 500) AS result FROM tool_executions
+                   WHERE task_id = %s AND state <> 'proposed' ORDER BY created_at DESC LIMIT 10""",
+                (task["id"],)).fetchall()}))
+
+    @staticmethod
+    def _inputs(conn: psycopg.Connection, actor: ActorContext, mandate: Mandate) -> list[dict[str, Any]]:
+        columns = {"artifact": ("name || E'\\n' || content", "untrusted"),
+                   "memory": ("content", "provenance = 'external'"),
+                   "experience": ("summary || ' — attendu : ' || expected || ' — observé : ' || observed",
+                                  "untrusted")}
+        out = []
+        with conn.transaction():
+            set_actor(conn, actor.root_task_id, actor.depth)
+            for ref in mandate.inputs:
+                kind, ident = sources.parse(ref)
+                text, external = columns[kind]
+                row = conn.execute(f"SELECT left({text}, %s) AS c, length({text}) AS n, {external} AS external "
+                                   f"FROM {sources.TABLES[kind]} WHERE id = %s", (INPUT_CHARS, ident)).fetchone()
+                item: dict[str, Any] = {"ref": ref, "content": row["c"] if row else None}
+                if row and row["external"]:
+                    item["content"] = wrap_untrusted(row["c"])
+                if row and row["n"] > INPUT_CHARS:
+                    item |= {"truncated": True, "total_chars": row["n"]}
+                out.append(item)
+        return out
+
+    def mandate_rules(self, mandate: Mandate) -> str:
+        return (f"Outils du mandat : {', '.join(sorted(mandate.capabilities))}. Tout autre outil est refusé. "
+                "Aucun effet externe, aucune délégation, aucune demande de permission.")
+
+    def _build_mandate(self, conn: psycopg.Connection, task: dict[str, Any], conversation: list[dict[str, Any]],
+                       actor: ActorContext, memory: str, mandate: Mandate) -> LLMRequest:
+        messages = [{"role": "user", "content": dumps(self.mandate_state(conn, task, actor, mandate))}]
+        if memory:
+            messages.append({"role": "user", "content": memory})
+        messages += conversation
+        messages.append({"role": "user", "content": f"{SNAPSHOT_TAG}\n{snap.slot(self.cfg)}"})
+        return LLMRequest(profile=TaskProfile(task["profile"]), prompt_version=self.mandate_version,
+                          system_blocks=[self.mandate_directive, self.mandate_rules(mandate)],
+                          tools=self.registry.specs(capabilities=mandate.capabilities), messages=messages,
+                          max_output_tokens=int(self.cfg.section("delegation").get("max_output_tokens", 1024)),
+                          timeout_s=float(self.cfg.limits.get("llm_timeout_seconds", 120)))
+
     def build(self, conn: psycopg.Connection, task: dict[str, Any], conversation: list[dict[str, Any]],
-              choice: ModelChoice, actor: ActorContext, memory: str = "") -> LLMRequest:
+              choice: ModelChoice, actor: ActorContext, memory: str = "",
+              mandate: Mandate | None = None) -> LLMRequest:
+        if mandate is not None:
+            return self._build_mandate(conn, task, conversation, actor, memory, mandate)
         state = self.state(conn, task, actor)
         messages = [{"role": "user", "content": dumps(state)}]                   # 4. état
         if memory:
@@ -117,7 +191,7 @@ class ContextBuilder:
         messages.append({"role": "user", "content": f"{SNAPSHOT_TAG}\n{snap.slot(self.cfg)}"})
         return LLMRequest(profile=TaskProfile(task["profile"]), prompt_version=self.prompt_version,
                           system_blocks=[self.directive, self.rules_summary(conn)],
-                          tools=self.registry.specs(), messages=messages,
+                          tools=self.registry.specs(task["kind"]), messages=messages,
                           max_output_tokens=int(self.cfg.limits.get("max_output_tokens", 2048)),
                           timeout_s=float(self.cfg.limits.get("llm_timeout_seconds", 120)))
 

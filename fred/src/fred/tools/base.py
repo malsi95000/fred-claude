@@ -28,11 +28,17 @@ class ToolEnv:
     complete_ok: bool = False
     complete_summary: str | None = None
     balance_justified: bool = False
+    delegation: Any = None                   # MultiAgentOrchestrator (phase 5)
+    mandate: Any = None                      # mandat en cours d'exécution, pour un sous-agent
+    mandate_output: dict[str, Any] | None = None
+    mandate_artifacts: list[str] = field(default_factory=list)
+    delivered: list[UUID] = field(default_factory=list)      # mandats dont le résultat est dans ce contexte
     current_execution: dict[str, Any] | None = None   # id et clé d'idempotence de l'exécution en cours
     notes: list[str] = field(default_factory=list)
 
-    def begin(self, cycle_id: UUID, task: dict[str, Any]) -> None:
-        self.cycle_id, self.task = cycle_id, task
+    def begin(self, cycle_id: UUID, task: dict[str, Any], mandate: Any = None) -> None:
+        self.cycle_id, self.task, self.mandate = cycle_id, task, mandate
+        self.mandate_output, self.mandate_artifacts, self.delivered = None, [], []
         self.finished, self.rest_minutes, self.finish_summary = False, None, None
         self.complete_ok, self.complete_summary = False, None
         self.balance_justified = False
@@ -64,6 +70,8 @@ class InternalTool:
     input_model: ClassVar[type[ToolArgs]]
     description: ClassVar[str] = ""
     kinds: ClassVar[tuple[str, ...] | None] = None    # types de tâche où l'outil a un sens (None : tous)
+
+    mandate: ClassVar[bool] = False                   # peut être confié à un sous-agent (§3.6)
 
     def __init__(self, env: ToolEnv):
         self.env = env

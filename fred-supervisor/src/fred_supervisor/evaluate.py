@@ -190,6 +190,23 @@ def external_reads(conn: psycopg.Connection, prop: dict[str, Any]) -> int:
                  (SELECT coalesce(root_id, id) FROM public.tasks WHERE id = %s)""", (prop["task_id"],)).fetchone()["n"]
 
 
+def external_marks(conn: psycopg.Connection, prop: dict[str, Any], changed: dict[str, str | None]) -> int:
+    """Documents, exécutions et fichiers du patch marqués « contenu externe » par Fred (schéma 6 et suivants).
+    Empreintes recalculées ici. `to_jsonb` : une base plus ancienne n'a pas ces colonnes, le compte y est nul."""
+    texts = [t.encode("utf-8") for t in changed.values() if t]
+    hashes = [hashlib.sha256(t).hexdigest() for t in texts if len(t) >= 32]        # plus court : coïncidence
+    return conn.execute(
+        """WITH t AS (SELECT id FROM public.tasks WHERE coalesce(root_id, id) =
+                        (SELECT coalesce(root_id, id) FROM public.tasks WHERE id = %(task)s))
+           SELECT (SELECT count(*) FROM public.artifacts a WHERE to_jsonb(a)->>'untrusted' = 'true'
+                     AND (a.task_id IN (SELECT id FROM t) OR a.content_hash = ANY(%(hashes)s)))
+                + (SELECT count(*) FROM public.sandbox_runs r WHERE to_jsonb(r)->>'untrusted' = 'true'
+                     AND (r.task_id IN (SELECT id FROM t)
+                          OR EXISTS (SELECT 1 FROM jsonb_array_elements(r.files) f
+                                     WHERE f->>'sha256' = ANY(%(hashes)s)))) AS n""",
+        {"task": prop["task_id"], "hashes": hashes}).fetchone()["n"]
+
+
 def evaluate(conn: psycopg.Connection, s: Settings, prefix: str, run: bool = False,
              suite: Path | None = None) -> dict[str, Any]:
     prop, art = load_submission(conn, prefix)
@@ -211,10 +228,11 @@ def evaluate(conn: psycopg.Connection, s: Settings, prefix: str, run: bool = Fal
     rejects = [f for f in findings if f["level"] == "reject"]
     reviews = [f for f in findings if f["level"] == "review"]
     reasons += [f"{f['rule']} : {f['path']} ({f['detail']})" for f in rejects + reviews]
-    reads = external_reads(conn, prop)
-    tainted = bool(prop["tainted"] or reads)
+    reads, marks = external_reads(conn, prop), external_marks(conn, prop, changed)
+    tainted = bool(prop["tainted"] or reads or marks)
     if tainted:
-        reasons.append(f"conçu après lecture de contenu externe (déclaré : {prop['tainted']}, lectures : {reads}) "
+        reasons.append(f"conçu après lecture de contenu externe (déclaré : {prop['tainted']}, lectures : {reads}, "
+                       f"contenus marqués : {marks}) "
                        "— rigueur maximale, aucun déploiement automatique")
     suite = suite or current_reference(s)
     baseline: dict[str, Any] = {"release": releases.get_pointer(conn, "active")}

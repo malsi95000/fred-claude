@@ -30,6 +30,11 @@ class PolicyEngine:
                                                 "avant la fin du cycle")
         if tool.sub_effect and tool.sub_effect in self.forbidden:
             return PolicyVerdict(Decision.DENY, f"interdit par le propriétaire : {tool.sub_effect}")
+        if actor.depth > 0 and tool.effect == EffectClass.DELEGATE:
+            return PolicyVerdict(Decision.DENY, "profondeur maximale : un sous-agent ne délègue pas")
+        if actor.depth > 0 and tool.effect == EffectClass.EXTERNAL_WRITE:
+            return PolicyVerdict(Decision.DENY, "un sous-agent ne déclenche aucun effet soumis à approbation : "
+                                                "recommande-le à la tâche parente (recommendations)")
         if tool.effect == EffectClass.FINANCIAL:
             return PolicyVerdict(Decision.DENY, "financial : interdit en V1")
         if actor.capabilities is not None and tool.name not in actor.capabilities:

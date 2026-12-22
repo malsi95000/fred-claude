@@ -1,10 +1,10 @@
 # Fred par Claude — tout ce qui a été fait, comment et pourquoi
 
-8 décembre 2026, document rédigé par Claude pour le propriétaire de Fred.
+8 décembre 2026, complété le 21 décembre (phase 5), document rédigé par Claude pour le propriétaire de Fred.
 
 ## Contexte et lecture de ce document
 
-Fred est ton projet d'agent logiciel autonome : un noyau Python + PostgreSQL qui fait respecter tes règles (budgets, permissions, approbations, pause, journal), avec un LLM branché derrière un adaptateur. J'en ai codé les phases 1 à 4 de la spécification `FRED_SPEC_TECHNIQUE_V2.5.md` (version 2.5.1), plus une interface web et un superviseur séparé, `fred-admin`.
+Fred est ton projet d'agent logiciel autonome : un noyau Python + PostgreSQL qui fait respecter tes règles (budgets, permissions, approbations, pause, journal), avec un LLM branché derrière un adaptateur. J'en ai codé les phases 1 à 5 de la spécification `FRED_SPEC_TECHNIQUE_V2.5.md` (version 2.5.1), plus une interface web et un superviseur séparé, `fred-admin`.
 
 **Comment le projet est mené.** Tu conçois Fred avec deux conseillers, ChatGPT et moi. Tu relaies les réponses de l'un à l'autre et tu tranches. C'est pour cela que je sépare toujours les faits, les hypothèses et mes préférences, et que je signale les erreurs quand l'autre conseiller en trouve.
 
@@ -22,6 +22,7 @@ Fred est ton projet d'agent logiciel autonome : un noyau Python + PostgreSQL qui
 
 | Date | Étape | En une ligne |
 | --- | --- | --- |
+| 21 déc. 2026 | Phase 5 | Délégation à des sous-agents, codée sur le second PC ; en service le même jour sur ce PC : migration 006 appliquée après sauvegarde, version `876e97f12346` active. |
 | 8 déc. 2026 | Dépôt `fred-claude` | Commit local `ae7fa77` (126 fichiers) ; GitHub abandonné faute de connexion. |
 | 8 déc. 2026 | Mise en service phase 4 | Sauvegarde, répétition sur copie, migration 005, version `36b4e1cbcaa7` activée, suite de référence figée. |
 | 6–8 déc. 2026 | Phase 4 | Apprentissage sur preuves, escalade, mesure de la mémoire, performance, paliers, passerelles, déploiement automatique verrouillé. |
@@ -447,16 +448,42 @@ Ajoutée quand tu as dit « Oui, enregistre-la ». Jusque-là, une nouvelle vers
 
 Résultat de la phase côté superviseur : 72 tests (7 pour le déploiement automatique, 1 pour l'activation).
 
+## Phase 5 : la délégation (21 décembre)
+
+Une tâche peut confier un travail borné à un sous-agent. J'ai fait du sous-agent une **tâche ordinaire du noyau** (type `mandate`), pas un processus : il hérite ainsi des baux, du budget, du journal et de la reprise après crash, sans second système à surveiller.
+
+- **La base est encore l'arbitre.** Seule la fonction `mandate_create` crée un mandat. Elle refuse un second niveau, un budget supérieur au reste du parent, une quatrième délégation active, un doublon. Le worker n'a que la lecture sur la table.
+- **L'argent.** L'enveloppe du mandat est un enfant de celle du cycle parent. Celle-ci reste ouverte, comptée en plein, jusqu'à la fin du dernier mandat. Conséquence corrigée au passage : la tranche d'un objectif semblait épuisée pendant ce temps ; elle n'est plus bloquée tant qu'un mandat est actif.
+- **La méfiance.** Le résultat d'un sous-agent est une affirmation, balisée comme donnée. S'il a lu du web, le cycle du parent est contaminé, même quand il relit le résultat plus tard.
+- **Pas de détour.** Faire exécuter du code par un sous-agent n'évite pas la vérification indépendante de la tâche parente.
+- **Effet de bord trouvé par les tests.** Trois outils de plus alourdissaient chaque appel au point qu'un cycle perdait un appel sur six. Le modèle ne reçoit donc plus que les outils utilisables dans son type de tâche.
+- **Permission.** `delegate` est accordé d'office, comme la spécification le prévoit pour les effets internes. Tu peux le retirer avec `fred revoke`. Défaut ancien corrigé au passage : `fred init` redonnait une permission révoquée.
+
+### Deux relectures, une cinquantaine de défauts
+
+J'ai fait relire la phase par des agents chargés de la casser, puis j'ai fait relire mes corrections.
+
+- **Première relecture** : 27 défauts distincts. Exemples : un parent pouvait boucler sans fin en déléguant, un résultat payé pouvait se perdre, un fichier écrit après une lecture web redevenait « propre » à la relecture.
+- **Seconde relecture** : 23 défauts, dont 9 introduits par mes corrections, 2 par la phase 5 et 12 plus anciens. Le plus sérieux était ancien : un programme dont la sortie contenait un octet nul n'était pas inscrit en base, et la tâche se fermait sans vérification.
+- **Preuve** : 22 des 23 sont corrigés, chacun avec un test. J'ai ensuite annulé les corrections une à une dans une copie, pour vérifier qu'un test échoue à chaque fois.
+- **Le 23ᵉ reste ouvert, par choix.** Une tâche ou un objectif créé après une lecture web n'est pas marqué comme tel. La spécification limite la contamination au cycle ; l'étendre rendrait suspecte presque toute activité née d'une veille. Les envois externes demandent toujours ton approbation.
+
+### Mise en service (21 décembre, second PC)
+
+Sauvegarde `fred-20261221T225652305639Z.dump`, restaurée avec succès dans une base jetable avant toute modification. Puis migration 006, tests de référence figés (`3384ba67c9f1b6d2`), version enregistrée et activée. Santé, journal et registre conformes ; objectifs, tâches, dépenses et documents inchangés. Les versions des phases 3 et 4 ont aussi exécuté un cycle sur une copie de la base migrée : on devrait pouvoir y revenir sans restaurer la base, mais l'essai était court et n'a pas utilisé la sandbox.
+
 ## Les tests
 
 ### État final
 
 | Projet | Tests | Durée | Particularité |
 | --- | --- | --- | --- |
-| Fred | 162 | quelques minutes | base dédiée `fred_test`, vidée avant chaque test ; 4 tests lancent de vrais conteneurs |
-| Superviseur | 72 | environ une minute | bases jetables ; ne lance jamais le vrai Fred en production |
+| Fred | 269 | quelques minutes | base dédiée `fred_test`, vidée avant chaque test ; 5 tests demandent de vrais conteneurs |
+| Superviseur | 77 | environ une minute | bases jetables ; ne lance jamais le vrai Fred en production |
 
-Dernier passage complet, dans la nuit du 7 au 8 décembre : 161 réussis sur 162 côté Fred. Le seul échec était la mesure de la mémoire, victime de l'étalement du budget à 2 h du matin ; corrigée, elle a été rejouée seule en vert. Un passage précédent avait aussi révélé l'échec d'AT-50 (message d'erreur reformulé dans la migration 005), corrigé de même. Côté superviseur : 72 sur 72.
+Passage du 21 décembre (second PC) : 264 réussis sur 264 lancés ; les 5 tests `real_sandbox` n'ont pas tourné, Fred-Lab étant absente de ce PC. Superviseur : 76 réussis, 1 ignoré pour la même raison.
+
+Passage complet précédent, dans la nuit du 7 au 8 décembre : 161 réussis sur 162 côté Fred. Le seul échec était la mesure de la mémoire, victime de l'étalement du budget à 2 h du matin ; corrigée, elle a été rejouée seule en vert. Un passage précédent avait aussi révélé l'échec d'AT-50 (message d'erreur reformulé dans la migration 005), corrigé de même. Côté superviseur : 72 sur 72.
 
 ### Comment j'ai choisi quoi tester
 
@@ -639,7 +666,7 @@ Certaines erreurs de la V2.3.1, relevées dans mes réponses à ChatGPT, ont ét
 ### Décisions encore ouvertes
 
 - **D6, fournisseurs LLM** : la plus bloquante. Sans elle, pas de vrai modèle, et toutes les mesures (mémoire, paliers, coûts) restent des vérifications d'outils.
-- **D9, canal de messages** ; **D5, hébergement** ; **D10, aspects légaux** ; **D8, ordre des phases 5 à 7**.
+- **D9, canal de messages** ; **D5, hébergement** ; **D10, aspects légaux** ; **D8, ordre des phases 6 et 7**.
 - **D11, test de 72 h** : à lancer par toi.
 - **D13, limite de réinvestissement** (période et maximum mensuel) ; **D14, premier canal de revenus**.
 - **D16, valeurs d'exemple** du planificateur et des finances (0,25 € par cycle, 0,66 € par jour…) : à valider avec D6, avant un vrai LLM.
@@ -667,7 +694,7 @@ Je préfère le dire clairement plutôt que de laisser croire à une sécurité 
 2. **Trancher D6 avec ChatGPT** (fournisseurs LLM), puis D16 (valeurs de budget réelles). C'est le passage du « système qui marche » au « Fred qui fait quelque chose ».
 3. **Durcir l'isolement** avant tout déploiement automatique : authentification scram, compte Windows dédié pour Fred, évaluateur en conteneur. Cela demande des réglages système que je ferai seulement avec ton accord explicite.
 4. **Faire les 10 déploiements de calibration** à la main, au fil des propositions de Fred, pour vérifier que l'évaluateur juge correctement.
-5. **Phases 5 et suivantes** de la spécification, après D8.
+5. **Phases 6 et suivantes** de la spécification, après D8.
 
 ### Où trouver quoi
 

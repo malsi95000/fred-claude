@@ -91,7 +91,7 @@ const LABELS = {
   approval_request: "demande", blocker: "bloquant", alert: "alerte", result: "résultat", anchor: "ancre",
   passed: "réussi", timeout: "délai dépassé", error: "erreur", search: "recherche", fetch: "lecture",
   developing: "en préparation", submitted: "soumise", withdrawn: "retirée",
-  needs_review: "à revoir", rejected: "rejetée",
+  needs_review: "à revoir", rejected: "rejetée", budget_exhausted: "budget épuisé",
 };
 const TONE = {
   succeeded: "ok", success: "ok", validated: "ok", active: "ok", approved: "ok", granted: "ok", ok: "ok",
@@ -101,7 +101,7 @@ const TONE = {
   failed: "bad", denied: "bad", unknown: "bad", failure: "bad", abandoned: "bad", refused: "bad",
   blocker: "bad", alert: "warn", "échec": "bad", refuted: "bad",
   passed: "ok", timeout: "bad", error: "bad", submitted: "info", developing: "info", needs_review: "warn",
-  rejected: "bad", withdrawn: "",
+  rejected: "bad", withdrawn: "", budget_exhausted: "bad",
 };
 function badge(value, label) {
   return h("span", { class: "badge " + (TONE[value] || ""), text: label || LABELS[value] || value });
@@ -162,7 +162,7 @@ function argsTable(args) {
 
 const TABS = [
   ["dashboard", "Tableau de bord"], ["decide", "À décider"], ["goals", "Objectifs"], ["tasks", "Tâches"],
-  ["autonomy", "Autonomie"], ["learning", "Apprentissage"],
+  ["autonomy", "Autonomie"], ["learning", "Apprentissage"], ["delegation", "Délégation"],
   ["memory", "Mémoire"], ["experiences", "Expériences"], ["files", "Fichiers"], ["outbox", "Messages"],
   ["journal", "Journal"], ["permissions", "Permissions"], ["health", "Santé"],
 ];
@@ -624,6 +624,38 @@ views.learning = async () => {
       egRows.length ? table(["Destination", "Type", "Tentatives", "Dernière", "Motif"], egRows)
                     : h("p", { class: "muted small", text: "Aucune sortie demandée sans règle." }))
       : empty("Schéma du superviseur de phase 4 absent (fred-admin init).")));
+};
+
+views.delegation = async () => {
+  const d = await api("/api/delegation");
+  const l = d.limits;
+  const profiles = { research: "recherche", development: "développement", reflection: "réflexion", memory: "mémoire" };
+  const names = list => list.length ? list.join(", ") : "aucune";
+  const mandate = m => h("section", { class: "card" },
+    h("div", { class: "row" }, badge(m.status), m.untrusted_content ? badge("waiting_owner", "a lu du contenu externe") : null,
+      m.status !== "active" && !m.collected_at ? badge("info", "pas encore remis") : null,
+      h("span", { class: "muted small", text: dt(m.created_at) })),
+    h("div", { class: "stack", style: "margin-top:8px" },
+      fredText("Objectif confié", m.objective),
+      kv([["Pour la tâche", m.parent_title], ["Critères", m.acceptance_criteria], ["Profil", profiles[m.profile] || m.profile],
+          ["Outils accordés", names(m.capabilities)],
+          m.refused_capabilities.length ? ["Outils refusés", names(m.refused_capabilities)] : null,
+          ["Coût", `${eur(m.cost_eur_micros)} sur ${eur(m.budget_eur_micros)}`],
+          ["Appels au modèle", `${m.llm_calls} sur ${m.max_llm_calls}`], ["Échéance", full(m.deadline)],
+          m.reason && m.status !== "succeeded" ? ["Motif", m.reason] : null]),
+      m.output ? h("details", {}, h("summary", { text: "Résultat affirmé par le sous-agent" }), h("pre", { text: json(m.output) })) : null));
+  const roots = d.roots_today.map(r => [r.title, eur(r.spent), String(r.mandates),
+    bar(d.per_day_eur_micros ? r.spent / d.per_day_eur_micros : 0, d.per_day_eur_micros && r.spent > l.root_alert_share * d.per_day_eur_micros ? "warn" : "")]);
+  const refusals = d.refusals.map(e => [h("span", { class: "small", text: dt(e.ts) }), profiles[e.payload.profile] || "—",
+    h("span", { class: "small", text: e.payload.reason })]);
+  return h("div", {},
+    h("div", { class: "page-head" }, h("h1", { text: "Délégation" }),
+      h("span", { class: "muted small", text: `Sous-agents : ${l.max_active_per_task} mandats actifs au plus par tâche, ` +
+        `${l.max_active_total} en tout, aucun effet externe, aucune délégation en cascade.` })),
+    d.mandates.length ? d.mandates.map(mandate) : card("Mandats", empty("Aucun mandat : Fred n'a encore rien délégué.")),
+    card("Coût du jour par tâche racine, mandats compris", roots.length
+      ? table(["Tâche", "Engagé ou réservé", "Mandats", "Part du budget LLM du jour"], roots) : empty("Aucune dépense aujourd'hui.")),
+    card("Délégations refusées", refusals.length ? table(["Quand", "Profil", "Motif"], refusals) : empty("Aucun refus.")));
 };
 
 views.experiences = async () => {

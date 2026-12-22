@@ -249,6 +249,36 @@ def learning_view(conn: psycopg.Connection) -> dict[str, Any]:
     return {"procedures": procs, "to_validate": facts, "events": escal, "memory_eval": report, "supervisor": supervisor}
 
 
+def delegation_view(conn: psycopg.Connection, cfg: Config) -> dict[str, Any]:
+    """Phase 5, lecture seule : mandats confiés à des sous-agents, coût du jour par tâche racine, refus récents."""
+    if not conn.execute("SELECT to_regclass('public.mandates') IS NOT NULL AS ok").fetchone()["ok"]:
+        raise OwnerError("Base en schéma antérieur à la phase 5 : appliquez la migration 006 (`python -m fred init`).")
+    d = cfg.section("delegation")
+    per_day = (snap.limits(conn).get("llm_api") or {}).get("per_day_eur_micros")
+    return {
+        "limits": {k: d.get(k) for k in ("max_depth", "max_active_per_task", "max_active_total", "min_budget_eur",
+                                         "max_per_day_per_profile", "root_alert_share", "mandate_effects")},
+        "per_day_eur_micros": per_day,
+        "mandates": conn.execute(
+            """SELECT m.id, m.task_id, m.parent_task_id, p.title AS parent_title, m.objective, m.acceptance_criteria,
+                      m.profile, m.capabilities, m.refused_capabilities, m.inputs, m.budget_eur_micros, m.deadline,
+                      m.max_llm_calls, m.result_schema, coalesce(m.status, 'active') AS status, m.reason, m.output,
+                      m.artifact_refs, m.untrusted_content, m.cost_eur_micros, m.created_at, m.finished_at,
+                      m.collected_at, (SELECT count(*) FROM llm_calls l WHERE l.task_id = m.task_id) AS llm_calls
+               FROM mandates m JOIN tasks p ON p.id = m.parent_task_id
+               ORDER BY (m.finished_at IS NULL) DESC, m.created_at DESC LIMIT 50""").fetchall(),
+        "roots_today": conn.execute(
+            """SELECT t.id, t.title, t.kind, root_task_spent_today(t.id) AS spent,
+                      (SELECT count(*) FROM mandates m WHERE m.root_task_id = t.id) AS mandates
+               FROM tasks t WHERE t.id IN (
+                 SELECT DISTINCT root_task_id FROM spend_ledger
+                 WHERE entry_type = 'reserve' AND created_at >= date_trunc('day', now()))
+               ORDER BY spent DESC LIMIT 15""").fetchall(),
+        "refusals": conn.execute("""SELECT ts, payload FROM events WHERE kind = 'mandate_refused'
+                                    ORDER BY seq DESC LIMIT 15""").fetchall(),
+    }
+
+
 def experiences(conn: psycopg.Connection, limit: int = 40) -> list[dict[str, Any]]:
     return conn.execute(
         """SELECT e.id, e.outcome, e.summary, e.expected, e.observed, e.created_at, t.title AS task_title,

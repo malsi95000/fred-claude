@@ -6,7 +6,7 @@ from __future__ import annotations
 import json
 from argparse import Namespace
 
-from fred import cli
+from fred import bootstrap, cli
 from fred.core import health
 from fred.core.worker import Worker
 from fred.inference.fake import DemoFakeLLM, call, respond
@@ -28,6 +28,8 @@ def results(admin, tool: str) -> list[dict]:
 
 
 def test_permission_requests_bounded_and_decided_by_owner_only(make_rt, admin, cfg, capsys):
+    # accordée d'office depuis la phase 5 : ici, le propriétaire ne l'a pas accordée
+    admin.execute("DELETE FROM permission_grants WHERE capability = 'effect:delegate'")
     rt = make_rt([ask("effect:delegate"), ask("effect:delegate"), ask("effect:financial"),
                   ask("effect:permission_change"), ask("effect:local_read"), ask("pas une capacité"), FINISH])
     make_step(rt.conn)
@@ -51,6 +53,14 @@ def test_permission_requests_bounded_and_decided_by_owner_only(make_rt, admin, c
     cli.cmd_grant(cfg, Namespace(capability="effect:delegate", evidence="décision du 5 décembre", request=None))
     assert one(admin, "SELECT count(*) FROM permission_grants WHERE capability = 'effect:delegate' "
                       "AND revoked_at IS NULL") == 1
+
+
+def test_a_revoked_permission_does_not_come_back_with_init(admin, cfg):
+    active = "SELECT count(*) FROM permission_grants WHERE capability = 'effect:delegate' AND revoked_at IS NULL"
+    assert one(admin, active) == 1
+    admin.execute("UPDATE permission_grants SET revoked_at = now() WHERE capability = 'effect:delegate'")
+    bootstrap.seed(cfg, cfg.db.name)
+    assert one(admin, active) == 0
 
 
 def test_grant_answers_a_pending_request(make_rt, admin, cfg):

@@ -23,6 +23,7 @@ from ..economics import stages
 from ..settings import HOME, ROOT, eur, fmt_eur
 from .base import InternalTool, fail, ok
 from .files import root as workspace_root
+from .files import untrusted
 from .sandbox import SandboxRun, SandboxRunArgs
 
 CODE_DIRS = ("src", "prompts", "migrations")
@@ -114,6 +115,17 @@ class InspectSource(InternalTool):
                    "content": text[:MAX_CHARS], "truncated": len(text) > MAX_CHARS})
 
 
+def _external(conn: Any, actor: ActorContext) -> bool:
+    """Du contenu externe est-il entré dans ce cycle, ou dans la tâche racine et ses mandats ?"""
+    return bool(actor.tainted) or conn.execute(
+        """WITH t AS (SELECT id FROM tasks WHERE coalesce(root_id, id) = %s)
+           SELECT EXISTS (SELECT 1 FROM web_reads WHERE status = 'ok' AND task_id IN (SELECT id FROM t))
+               OR EXISTS (SELECT 1 FROM cycles WHERE tainted AND task_id IN (SELECT id FROM t))
+               OR EXISTS (SELECT 1 FROM artifacts WHERE untrusted AND task_id IN (SELECT id FROM t))
+               OR EXISTS (SELECT 1 FROM sandbox_runs WHERE untrusted AND task_id IN (SELECT id FROM t)) AS e""",
+        (actor.root_task_id or actor.task_id,)).fetchone()["e"]
+
+
 class ProposeChange(InternalTool):
     name = "propose_change"
     input_model = ProposeChangeArgs
@@ -132,11 +144,7 @@ class ProposeChange(InternalTool):
             if st is not None and st["remaining"] < cost:
                 return fail("stage_budget", f"coût maximal {fmt_eur(cost)} au-delà du reste de la tranche "
                                             f"({fmt_eur(st['remaining'])})")
-        external = conn.execute(
-            """SELECT 1 FROM web_reads w JOIN tasks t ON t.id = w.task_id
-               WHERE coalesce(t.root_id, t.id) = %s AND w.status = 'ok' LIMIT 1""",
-            (actor.root_task_id or actor.task_id,)).fetchone() is not None
-        tainted = bool(actor.tainted or external)
+        tainted = _external(conn, actor)
         files = files_of(ROOT)
         total = sum(len(v) for v in files.values())
         row = conn.execute(
@@ -203,6 +211,9 @@ class ProposePatch(InternalTool):
                  jsonb(changed))).fetchone()
             conn.execute("UPDATE change_proposals SET status = 'developing', updated_at = now() WHERE id = %s",
                          (args.proposal_id,))
+            if _external(conn, actor) or untrusted(conn, [(f"{rel}/{m['path']}", m["sha256"], m["bytes"])
+                                                          for m in manifest if m["sha256"]]):
+                conn.execute("SELECT change_taint(%s)", (args.proposal_id,))   # contenu entré après l'ouverture
         return ok({"artifact_id": str(art["id"]), "files": manifest, "diff_hash": diff_hash(changed)})
 
 
@@ -241,6 +252,8 @@ class SubmitChange(InternalTool):
         if not art:
             return fail("no_artifact", "aucun patch enregistré (propose_patch)")
         with conn.transaction():
+            if _external(conn, actor):
+                conn.execute("SELECT change_taint(%s)", (args.proposal_id,))
             conn.execute("UPDATE change_proposals SET status = 'submitted', updated_at = now() WHERE id = %s",
                          (args.proposal_id,))
             conn.execute("INSERT INTO outbox (kind, body, ref_id) VALUES ('result', %s, %s)",

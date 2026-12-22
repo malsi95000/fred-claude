@@ -36,8 +36,25 @@ def check(conn: psycopg.Connection) -> list[dict[str, Any]]:
              AND NOT EXISTS (SELECT 1 FROM spend_ledger o WHERE o.reservation_id = r.reservation_id
                              AND o.entry_type IN ('commit', 'release'))
              AND NOT EXISTS (SELECT 1 FROM cycles c WHERE c.budget_reservation_id = r.reservation_id
-                             AND c.ended_at IS NULL)""").fetchone()["n"]
+                             AND c.ended_at IS NULL)
+             AND NOT EXISTS (SELECT 1 FROM mandates m JOIN cycles c ON c.id = m.parent_cycle_id
+                             WHERE c.budget_reservation_id = r.reservation_id AND m.finished_at IS NULL)"""
+    ).fetchone()["n"]
     add("aucune enveloppe orpheline", n == 0, f"{n} enveloppe(s)")
+    n = conn.execute("""SELECT count(*) AS n FROM mandates m JOIN tasks t ON t.id = m.task_id
+                        JOIN tasks p ON p.id = m.parent_task_id WHERE m.finished_at IS NULL
+                        AND (t.state IN ('succeeded', 'failed', 'cancelled') OR m.deadline < now() - interval '1 hour'
+                             OR p.state IN ('succeeded', 'failed', 'cancelled'))""").fetchone()["n"]
+    add("aucun mandat à l'abandon", n == 0, f"{n} mandat(s), clos au prochain tour du worker", level="avertissement")
+    n = conn.execute(
+        """SELECT count(*) AS n FROM spend_ledger r WHERE r.entry_type = 'reserve'
+             AND r.reservation_kind IN ('cycle_envelope', 'mandate_envelope')
+             AND EXISTS (SELECT 1 FROM mandates m JOIN cycles c ON c.id = m.parent_cycle_id
+                         WHERE r.reservation_id IN (c.budget_reservation_id, m.budget_reservation_id))
+             AND (SELECT coalesce(sum(budget_exposure(k.reservation_id)), 0) FROM spend_ledger k
+                  WHERE k.parent_reservation_id = r.reservation_id AND k.entry_type = 'reserve')
+                 > r.amount_eur_micros""").fetchone()["n"]
+    add("budgets des mandats dans ceux de leurs parents", n == 0, f"{n} enveloppe(s) dépassée(s)")
     lim = snap.limits(conn)
     llm_cap = int(lim.get("llm_api", {}).get("per_month_eur_micros") or 0)
     committed, open_ = snap.exposure(conn, "llm_api", "month")
@@ -56,6 +73,9 @@ def check(conn: psycopg.Connection) -> list[dict[str, Any]]:
              SELECT 1 FROM tool_executions x WHERE x.task_id = t.id AND x.state = 'waiting_approval')"""
     ).fetchone()["n"]
     add("aucune tâche en attente sans demande", n == 0, f"{n} tâche(s)", level="avertissement")
+    n = conn.execute("""SELECT count(*) AS n FROM tool_executions x JOIN tasks t ON t.id = x.task_id
+                        WHERE x.state = 'waiting_approval' AND t.state IN ('succeeded', 'failed')""").fetchone()["n"]
+    add("aucune demande restée sur une tâche close", n == 0, f"{n} demande(s)", level="avertissement")
     n = conn.execute("SELECT count(*) AS n FROM tool_executions WHERE state = 'unknown' AND resolution IS NULL"
                      ).fetchone()["n"]
     add("aucune issue inconnue à trancher", n == 0, f"{n} exécution(s) : fred unknown", level="avertissement")
